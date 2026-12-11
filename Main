@@ -1,4 +1,4 @@
--- RhythmGui | Snap-Back Recycle Detection + UICorner (0.5, 0) Hold + Discrete UI + Saved Config
+-- RhythmGui | Rayfield Aesthetic + Config Share/Import + Snap-Back Recycle + UICorner (0.5, 0) Hold
 -- Targets: PlayerGui > RhythmGui > Frame > Frame ({0, 960}, {0, 512})
 -- Lanes:
 --   Lane 1: Pos 0,0 0,0     / Size 0,149 1,0
@@ -33,6 +33,7 @@ local DEFAULT_SPEED_PX_PER_SEC = 1100
 
 local CONFIG_FOLDER = "RhythmController4K"
 local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
+local SHARE_PREFIX = "R4K1:"
 local memoryConfig = nil
 
 local DEFAULT_LANES = {
@@ -121,6 +122,78 @@ local mapStats = { seen = 0, hit = 0, skipped = 0 }
 
 local refreshUiFn = nil
 local uiScreenGui = nil
+
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_LOOKUP = {}
+for i = 1, #B64_CHARS do
+	B64_LOOKUP[string.sub(B64_CHARS, i, i)] = i - 1
+end
+
+local function base64Encode(data)
+	local out = {}
+	local len = #data
+	for i = 1, len, 3 do
+		local b1 = string.byte(data, i)
+		local b2 = (i + 1 <= len) and string.byte(data, i + 1) or 0
+		local b3 = (i + 2 <= len) and string.byte(data, i + 2) or 0
+		local n = bit32.bor(bit32.lshift(b1, 16), bit32.lshift(b2, 8), b3)
+
+		local c1 = bit32.band(bit32.rshift(n, 18), 63) + 1
+		local c2 = bit32.band(bit32.rshift(n, 12), 63) + 1
+		local c3 = bit32.band(bit32.rshift(n, 6), 63) + 1
+		local c4 = bit32.band(n, 63) + 1
+
+		table.insert(out, string.sub(B64_CHARS, c1, c1))
+		table.insert(out, string.sub(B64_CHARS, c2, c2))
+		table.insert(out, (i + 1 <= len) and string.sub(B64_CHARS, c3, c3) or "=")
+		table.insert(out, (i + 2 <= len) and string.sub(B64_CHARS, c4, c4) or "=")
+	end
+	return table.concat(out)
+end
+
+local function base64Decode(str)
+	local cleaned = string.gsub(tostring(str or ""), "[^A-Za-z0-9+/=]", "")
+	if #cleaned == 0 or (#cleaned % 4) ~= 0 then
+		return nil
+	end
+	local out = {}
+	for i = 1, #cleaned, 4 do
+		local ch1 = string.sub(cleaned, i, i)
+		local ch2 = string.sub(cleaned, i + 1, i + 1)
+		local ch3 = string.sub(cleaned, i + 2, i + 2)
+		local ch4 = string.sub(cleaned, i + 3, i + 3)
+
+		local v1 = B64_LOOKUP[ch1]
+		local v2 = B64_LOOKUP[ch2]
+		if not v1 or not v2 then
+			return nil
+		end
+		local v3 = (ch3 == "=") and 0 or B64_LOOKUP[ch3]
+		local v4 = (ch4 == "=") and 0 or B64_LOOKUP[ch4]
+		if (ch3 ~= "=" and not v3) or (ch4 ~= "=" and not v4) then
+			return nil
+		end
+
+		local n = bit32.bor(
+			bit32.lshift(v1, 18),
+			bit32.lshift(v2, 12),
+			bit32.lshift(v3, 6),
+			v4
+		)
+		local b1 = bit32.band(bit32.rshift(n, 16), 255)
+		local b2 = bit32.band(bit32.rshift(n, 8), 255)
+		local b3 = bit32.band(n, 255)
+
+		table.insert(out, string.char(b1))
+		if ch3 ~= "=" then
+			table.insert(out, string.char(b2))
+		end
+		if ch4 ~= "=" then
+			table.insert(out, string.char(b3))
+		end
+	end
+	return table.concat(out)
+end
 
 local function near(a, b, tol)
 	return math.abs(a - b) <= (tol or 1)
@@ -232,6 +305,69 @@ local function applyConfigTable(cfg)
 		end
 	end
 	rebuildKeybindMap()
+end
+
+local function exportConfigString()
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(buildConfigPayload())
+	end)
+	if not ok or type(encoded) ~= "string" then
+		return ""
+	end
+	return SHARE_PREFIX .. base64Encode(encoded)
+end
+
+local function importConfigString(rawInput)
+	local trimmed = string.gsub(tostring(rawInput or ""), "^%s*(.-)%s*$", "%1")
+	if trimmed == "" then
+		return false, "Empty config string"
+	end
+
+	local jsonText = nil
+	if string.sub(trimmed, 1, #SHARE_PREFIX) == SHARE_PREFIX then
+		local payloadB64 = string.sub(trimmed, #SHARE_PREFIX + 1)
+		jsonText = base64Decode(payloadB64)
+		if not jsonText then
+			return false, "Invalid share code"
+		end
+	elseif string.sub(trimmed, 1, 1) == "{" then
+		jsonText = trimmed
+	else
+		jsonText = base64Decode(trimmed)
+		if not jsonText then
+			return false, "Unrecognized format"
+		end
+	end
+
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(jsonText)
+	end)
+	if not okDecode or type(decoded) ~= "table" then
+		return false, "Corrupt config data"
+	end
+
+	applyConfigTable(decoded)
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+	return true, "Imported & saved"
+end
+
+local function copyToClipboard(text)
+	if type(setclipboard) == "function" then
+		local ok = pcall(setclipboard, text)
+		if ok then
+			return true
+		end
+	end
+	if type(toclipboard) == "function" then
+		local ok = pcall(toclipboard, text)
+		if ok then
+			return true
+		end
+	end
+	return false
 end
 
 local function loadConfig()
@@ -630,7 +766,6 @@ local function collectNotesByLane(container, dt)
 			local dy = prevPos and (absPos.Y - prevPos.Y) or 0
 			local dx = prevPos and math.abs(absPos.X - prevPos.X) or 0
 
-			-- Frame snapped back upward or switched lanes: reset hit/hold state so it can trigger again
 			local snappedUp = prevPos and (dy < -12)
 			local laneSwitched = prevLaneIdx and lane and (prevLaneIdx ~= lane.index)
 			if snappedUp or laneSwitched then
@@ -834,14 +969,29 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
-local function buildDiscreteUI()
-	local old = playerGui:FindFirstChild("RhythmDiscreteUI")
+local function buildRayfieldUI()
+	local old = playerGui:FindFirstChild("RhythmRayfieldUI")
 	if old then
 		old:Destroy()
 	end
+	local legacy = playerGui:FindFirstChild("RhythmDiscreteUI")
+	if legacy then
+		legacy:Destroy()
+	end
+
+	local RAYFIELD_BG = Color3.fromRGB(18, 19, 24)
+	local RAYFIELD_SURFACE = Color3.fromRGB(25, 27, 34)
+	local RAYFIELD_ELEVATED = Color3.fromRGB(32, 35, 44)
+	local RAYFIELD_BORDER = Color3.fromRGB(45, 49, 62)
+	local RAYFIELD_ACCENT = Color3.fromRGB(92, 138, 255)
+	local RAYFIELD_ACCENT_SOFT = Color3.fromRGB(36, 52, 92)
+	local RAYFIELD_TEXT = Color3.fromRGB(238, 241, 248)
+	local RAYFIELD_MUTED = Color3.fromRGB(145, 152, 168)
+	local RAYFIELD_OK = Color3.fromRGB(72, 204, 138)
+	local RAYFIELD_WARN = Color3.fromRGB(235, 102, 112)
 
 	local gui = Instance.new("ScreenGui")
-	gui.Name = "RhythmDiscreteUI"
+	gui.Name = "RhythmRayfieldUI"
 	gui.ResetOnSpawn = false
 	gui.DisplayOrder = 50
 	gui.Enabled = runtime.uiVisible
@@ -849,70 +999,104 @@ local function buildDiscreteUI()
 	uiScreenGui = gui
 
 	local win = Instance.new("Frame")
-	win.Size = UDim2.fromOffset(312, 348)
-	win.Position = UDim2.fromOffset(22, 22)
-	win.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+	win.Size = UDim2.fromOffset(470, 340)
+	win.Position = UDim2.fromOffset(36, 36)
+	win.BackgroundColor3 = RAYFIELD_BG
 	win.BorderSizePixel = 0
 	win.Active = true
 	win.Parent = gui
-	Instance.new("UICorner", win).CornerRadius = UDim.new(0, 8)
+	Instance.new("UICorner", win).CornerRadius = UDim.new(0, 10)
 
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(38, 44, 54)
-	stroke.Thickness = 1
-	stroke.Parent = win
+	local winStroke = Instance.new("UIStroke")
+	winStroke.Color = RAYFIELD_BORDER
+	winStroke.Thickness = 1
+	winStroke.Parent = win
 
-	local titleBar = Instance.new("Frame")
-	titleBar.Size = UDim2.new(1, 0, 0, 28)
-	titleBar.BackgroundColor3 = Color3.fromRGB(22, 25, 31)
-	titleBar.BorderSizePixel = 0
-	titleBar.Parent = win
-	Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+	local topAccent = Instance.new("Frame")
+	topAccent.Size = UDim2.new(1, 0, 0, 2)
+	topAccent.Position = UDim2.fromOffset(0, 0)
+	topAccent.BackgroundColor3 = RAYFIELD_ACCENT
+	topAccent.BorderSizePixel = 0
+	topAccent.Parent = win
+	Instance.new("UICorner", topAccent).CornerRadius = UDim.new(0, 2)
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 42)
+	topBar.Position = UDim2.fromOffset(0, 2)
+	topBar.BackgroundColor3 = RAYFIELD_SURFACE
+	topBar.BorderSizePixel = 0
+	topBar.Parent = win
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 10)
+
+	local topBarFix = Instance.new("Frame")
+	topBarFix.Size = UDim2.new(1, 0, 0, 10)
+	topBarFix.Position = UDim2.new(0, 0, 1, -10)
+	topBarFix.BackgroundColor3 = RAYFIELD_SURFACE
+	topBarFix.BorderSizePixel = 0
+	topBarFix.Parent = topBar
+
+	local brandDot = Instance.new("Frame")
+	brandDot.Size = UDim2.fromOffset(8, 8)
+	brandDot.Position = UDim2.fromOffset(14, 17)
+	brandDot.BackgroundColor3 = RAYFIELD_ACCENT
+	brandDot.BorderSizePixel = 0
+	brandDot.Parent = topBar
+	Instance.new("UICorner", brandDot).CornerRadius = UDim.new(1, 0)
 
 	local titleLbl = Instance.new("TextLabel")
-	titleLbl.Size = UDim2.new(1, -106, 1, 0)
-	titleLbl.Position = UDim2.fromOffset(10, 0)
+	titleLbl.Size = UDim2.new(0, 120, 1, 0)
+	titleLbl.Position = UDim2.fromOffset(28, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "4K CTRL"
-	titleLbl.TextColor3 = Color3.fromRGB(215, 222, 232)
-	titleLbl.Font = Enum.Font.Code
-	titleLbl.TextSize = 12
+	titleLbl.Text = "Rayfield 4K"
+	titleLbl.TextColor3 = RAYFIELD_TEXT
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
 	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-	titleLbl.Parent = titleBar
+	titleLbl.Parent = topBar
 
-	local hideBtn = Instance.new("TextButton")
-	hideBtn.Size = UDim2.fromOffset(26, 20)
-	hideBtn.Position = UDim2.new(1, -94, 0, 4)
-	hideBtn.BackgroundColor3 = Color3.fromRGB(38, 44, 54)
-	hideBtn.TextColor3 = Color3.fromRGB(210, 216, 225)
-	hideBtn.Font = Enum.Font.Code
-	hideBtn.TextSize = 11
-	hideBtn.Text = "x"
-	hideBtn.BorderSizePixel = 0
-	hideBtn.Parent = titleBar
-	Instance.new("UICorner", hideBtn).CornerRadius = UDim.new(0, 4)
-	hideBtn.MouseButton1Click:Connect(function()
-		setUiVisible(false)
-	end)
+	local subPill = Instance.new("TextLabel")
+	subPill.Size = UDim2.new(0, 185, 0, 22)
+	subPill.Position = UDim2.fromOffset(142, 10)
+	subPill.BackgroundColor3 = RAYFIELD_ELEVATED
+	subPill.TextColor3 = RAYFIELD_MUTED
+	subPill.Font = Enum.Font.Code
+	subPill.TextSize = 10
+	subPill.BorderSizePixel = 0
+	subPill.Parent = topBar
+	Instance.new("UICorner", subPill).CornerRadius = UDim.new(0, 6)
 
 	local runBtn = Instance.new("TextButton")
-	runBtn.Size = UDim2.fromOffset(58, 20)
-	runBtn.Position = UDim2.new(1, -64, 0, 4)
-	runBtn.BackgroundColor3 = Color3.fromRGB(32, 68, 48)
-	runBtn.TextColor3 = Color3.fromRGB(170, 245, 200)
-	runBtn.Font = Enum.Font.Code
+	runBtn.Size = UDim2.fromOffset(66, 24)
+	runBtn.Position = UDim2.new(1, -104, 0, 9)
+	runBtn.BackgroundColor3 = RAYFIELD_ACCENT_SOFT
+	runBtn.TextColor3 = RAYFIELD_OK
+	runBtn.Font = Enum.Font.GothamBold
 	runBtn.TextSize = 10
-	runBtn.Text = "RUN"
+	runBtn.Text = "ACTIVE"
 	runBtn.BorderSizePixel = 0
-	runBtn.Parent = titleBar
-	Instance.new("UICorner", runBtn).CornerRadius = UDim.new(0, 4)
-
+	runBtn.Parent = topBar
+	Instance.new("UICorner", runBtn).CornerRadius = UDim.new(0, 6)
 	runBtn.MouseButton1Click:Connect(function()
 		setRunningActive(not runtime.active)
 	end)
 
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(24, 24)
+	closeBtn.Position = UDim2.new(1, -32, 0, 9)
+	closeBtn.BackgroundColor3 = RAYFIELD_ELEVATED
+	closeBtn.TextColor3 = RAYFIELD_MUTED
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 11
+	closeBtn.Text = "×"
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Parent = topBar
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+	closeBtn.MouseButton1Click:Connect(function()
+		setUiVisible(false)
+	end)
+
 	local dragging, dragStart, startPos = false, nil, nil
-	titleBar.InputBegan:Connect(function(input)
+	topBar.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			dragging = true
 			dragStart = input.Position
@@ -931,57 +1115,120 @@ local function buildDiscreteUI()
 		end
 	end)
 
-	local statusLbl = Instance.new("TextLabel")
-	statusLbl.Size = UDim2.new(1, -16, 0, 20)
-	statusLbl.Position = UDim2.fromOffset(8, 32)
-	statusLbl.BackgroundTransparency = 1
-	statusLbl.TextColor3 = Color3.fromRGB(145, 175, 205)
-	statusLbl.Font = Enum.Font.Code
-	statusLbl.TextSize = 11
-	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-	statusLbl.Parent = win
+	-- Left Sidebar (Rayfield Tab Rail + Search)
+	local sidebar = Instance.new("Frame")
+	sidebar.Size = UDim2.fromOffset(132, 286)
+	sidebar.Position = UDim2.fromOffset(10, 50)
+	sidebar.BackgroundColor3 = RAYFIELD_SURFACE
+	sidebar.BorderSizePixel = 0
+	sidebar.Parent = win
+	Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 8)
+	local sideStroke = Instance.new("UIStroke")
+	sideStroke.Color = RAYFIELD_BORDER
+	sideStroke.Thickness = 1
+	sideStroke.Parent = sidebar
 
-	local tabNames = { "Bot", "Assist", "Human", "Keys" }
+	local searchBox = Instance.new("TextBox")
+	searchBox.Size = UDim2.new(1, -14, 0, 26)
+	searchBox.Position = UDim2.fromOffset(7, 8)
+	searchBox.BackgroundColor3 = RAYFIELD_ELEVATED
+	searchBox.TextColor3 = RAYFIELD_TEXT
+	searchBox.PlaceholderColor3 = RAYFIELD_MUTED
+	searchBox.PlaceholderText = "Search..."
+	searchBox.Text = ""
+	searchBox.ClearTextOnFocus = false
+	searchBox.Font = Enum.Font.Gotham
+	searchBox.TextSize = 11
+	searchBox.BorderSizePixel = 0
+	searchBox.Parent = sidebar
+	Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 6)
+
+	local tabNames = { "Bot", "Assist", "Human", "Keys", "Config" }
 	local tabButtons = {}
 	local pages = {}
 	local activeTab = "Bot"
 
-	local tabRow = Instance.new("Frame")
-	tabRow.Size = UDim2.new(1, -16, 0, 24)
-	tabRow.Position = UDim2.fromOffset(8, 55)
-	tabRow.BackgroundTransparency = 1
-	tabRow.Parent = win
+	local tabList = Instance.new("Frame")
+	tabList.Size = UDim2.new(1, -14, 1, -44)
+	tabList.Position = UDim2.fromOffset(7, 40)
+	tabList.BackgroundTransparency = 1
+	tabList.Parent = sidebar
 
-	local body = Instance.new("Frame")
-	body.Size = UDim2.new(1, -16, 1, -124)
-	body.Position = UDim2.fromOffset(8, 84)
-	body.BackgroundTransparency = 1
-	body.Parent = win
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.Padding = UDim.new(0, 4)
+	tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	tabLayout.Parent = tabList
+
+	-- Right Content Area
+	local contentArea = Instance.new("Frame")
+	contentArea.Size = UDim2.new(1, -158, 1, -56)
+	contentArea.Position = UDim2.fromOffset(148, 50)
+	contentArea.BackgroundColor3 = RAYFIELD_SURFACE
+	contentArea.BorderSizePixel = 0
+	contentArea.Parent = win
+	Instance.new("UICorner", contentArea).CornerRadius = UDim.new(0, 8)
+	local contentStroke = Instance.new("UIStroke")
+	contentStroke.Color = RAYFIELD_BORDER
+	contentStroke.Thickness = 1
+	contentStroke.Parent = contentArea
+
+	local sectionHeader = Instance.new("TextLabel")
+	sectionHeader.Size = UDim2.new(1, -20, 0, 24)
+	sectionHeader.Position = UDim2.fromOffset(10, 6)
+	sectionHeader.BackgroundTransparency = 1
+	sectionHeader.Text = "BOT CONFIGURATION"
+	sectionHeader.TextColor3 = RAYFIELD_MUTED
+	sectionHeader.Font = Enum.Font.GothamBold
+	sectionHeader.TextSize = 10
+	sectionHeader.TextXAlignment = Enum.TextXAlignment.Left
+	sectionHeader.Parent = contentArea
+
+	local pagesHolder = Instance.new("Frame")
+	pagesHolder.Size = UDim2.new(1, -16, 1, -34)
+	pagesHolder.Position = UDim2.fromOffset(8, 30)
+	pagesHolder.BackgroundTransparency = 1
+	pagesHolder.Parent = contentArea
+
+	local searchableRows = {} -- { frame, keywords }
+
+	local function applySearchFilter()
+		local q = string.lower(string.gsub(searchBox.Text or "", "^%s*(.-)%s*$", "%1"))
+		for _, entry in ipairs(searchableRows) do
+			if q == "" then
+				entry.frame.Visible = true
+			else
+				entry.frame.Visible = string.find(entry.keywords, q, 1, true) ~= nil
+			end
+		end
+	end
+
+	searchBox:GetPropertyChangedSignal("Text"):Connect(applySearchFilter)
 
 	local function selectTab(name)
 		activeTab = name
+		sectionHeader.Text = string.upper(name) .. " MODULE"
 		for tName, page in pairs(pages) do
 			page.Visible = (tName == name)
 		end
 		for tName, btn in pairs(tabButtons) do
-			btn.BackgroundColor3 = (tName == name) and Color3.fromRGB(48, 58, 74) or Color3.fromRGB(26, 30, 38)
-			btn.TextColor3 = (tName == name) and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(165, 173, 185)
+			local selected = (tName == name)
+			btn.BackgroundColor3 = selected and RAYFIELD_ACCENT_SOFT or RAYFIELD_ELEVATED
+			btn.TextColor3 = selected and RAYFIELD_TEXT or RAYFIELD_MUTED
 		end
 	end
 
 	for idx, tName in ipairs(tabNames) do
-		local w = math.floor((296 - (3 * 4)) / 4)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(w, 24)
-		b.Position = UDim2.fromOffset((idx - 1) * (w + 4), 0)
-		b.BackgroundColor3 = Color3.fromRGB(26, 30, 38)
-		b.TextColor3 = Color3.fromRGB(165, 173, 185)
-		b.Font = Enum.Font.Code
+		b.LayoutOrder = idx
+		b.Size = UDim2.new(1, 0, 0, 28)
+		b.BackgroundColor3 = RAYFIELD_ELEVATED
+		b.TextColor3 = RAYFIELD_MUTED
+		b.Font = Enum.Font.GothamBold
 		b.TextSize = 11
 		b.Text = tName
 		b.BorderSizePixel = 0
-		b.Parent = tabRow
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+		b.Parent = tabList
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
 		b.MouseButton1Click:Connect(function()
 			selectTab(tName)
 		end)
@@ -991,13 +1238,14 @@ local function buildDiscreteUI()
 		page.Size = UDim2.new(1, 0, 1, 0)
 		page.BackgroundTransparency = 1
 		page.ScrollBarThickness = 3
+		page.ScrollBarImageColor3 = RAYFIELD_ACCENT
 		page.CanvasSize = UDim2.fromOffset(0, 0)
 		page.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		page.Visible = false
-		page.Parent = body
+		page.Parent = pagesHolder
 
 		local layout = Instance.new("UIListLayout")
-		layout.Padding = UDim.new(0, 5)
+		layout.Padding = UDim.new(0, 6)
 		layout.SortOrder = Enum.SortOrder.LayoutOrder
 		layout.Parent = page
 
@@ -1006,67 +1254,54 @@ local function buildDiscreteUI()
 
 	local updaters = {}
 
-	local function addStepper(parent, labelText, getVal, setVal, step, minVal, maxVal, fmt)
-		local row = Instance.new("Frame")
-		row.Size = UDim2.new(1, -4, 0, 26)
-		row.BackgroundColor3 = Color3.fromRGB(24, 28, 35)
-		row.BorderSizePixel = 0
-		row.Parent = parent
-		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+	local function addRayfieldToggle(parent, titleText, descText, getActive, onToggle)
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -4, 0, 38)
+		card.BackgroundColor3 = RAYFIELD_ELEVATED
+		card.BorderSizePixel = 0
+		card.Parent = parent
+		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
 
-		local lbl = Instance.new("TextLabel")
-		lbl.Size = UDim2.new(1, -74, 1, 0)
-		lbl.Position = UDim2.fromOffset(8, 0)
-		lbl.BackgroundTransparency = 1
-		lbl.TextColor3 = Color3.fromRGB(210, 216, 225)
-		lbl.Font = Enum.Font.Code
-		lbl.TextSize = 11
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.Parent = row
+		local title = Instance.new("TextLabel")
+		title.Size = UDim2.new(1, -76, 0, 16)
+		title.Position = UDim2.fromOffset(10, 4)
+		title.BackgroundTransparency = 1
+		title.Text = titleText
+		title.TextColor3 = RAYFIELD_TEXT
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 11
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.Parent = card
 
-		local minus = Instance.new("TextButton")
-		minus.Size = UDim2.fromOffset(28, 20)
-		minus.Position = UDim2.new(1, -64, 0, 3)
-		minus.BackgroundColor3 = Color3.fromRGB(38, 44, 54)
-		minus.TextColor3 = Color3.fromRGB(240, 244, 250)
-		minus.Font = Enum.Font.Code
-		minus.TextSize = 12
-		minus.Text = "-"
-		minus.BorderSizePixel = 0
-		minus.Parent = row
-		Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 4)
+		local desc = Instance.new("TextLabel")
+		desc.Size = UDim2.new(1, -76, 0, 14)
+		desc.Position = UDim2.fromOffset(10, 20)
+		desc.BackgroundTransparency = 1
+		desc.Text = descText
+		desc.TextColor3 = RAYFIELD_MUTED
+		desc.Font = Enum.Font.Gotham
+		desc.TextSize = 10
+		desc.TextXAlignment = Enum.TextXAlignment.Left
+		desc.Parent = card
 
-		local plus = Instance.new("TextButton")
-		plus.Size = UDim2.fromOffset(28, 20)
-		plus.Position = UDim2.new(1, -32, 0, 3)
-		plus.BackgroundColor3 = Color3.fromRGB(38, 44, 54)
-		plus.TextColor3 = Color3.fromRGB(240, 244, 250)
-		plus.Font = Enum.Font.Code
-		plus.TextSize = 12
-		plus.Text = "+"
-		plus.BorderSizePixel = 0
-		plus.Parent = row
-		Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 4)
+		local pill = Instance.new("TextButton")
+		pill.Size = UDim2.fromOffset(54, 22)
+		pill.Position = UDim2.new(1, -64, 0.5, -11)
+		pill.Font = Enum.Font.GothamBold
+		pill.TextSize = 10
+		pill.BorderSizePixel = 0
+		pill.Parent = card
+		Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
 
 		local function sync()
-			local v = getVal()
-			lbl.Text = string.format("%s: " .. (fmt or "%g"), labelText, v)
+			local active = getActive()
+			pill.Text = active and "ON" or "OFF"
+			pill.BackgroundColor3 = active and RAYFIELD_ACCENT or RAYFIELD_BORDER
+			pill.TextColor3 = RAYFIELD_TEXT
 		end
 
-		minus.MouseButton1Click:Connect(function()
-			local nextV = math.clamp(getVal() - step, minVal, maxVal)
-			setVal(nextV)
-			saveConfig()
-			sync()
-			if refreshUiFn then
-				refreshUiFn()
-			end
-		end)
-
-		plus.MouseButton1Click:Connect(function()
-			local nextV = math.clamp(getVal() + step, minVal, maxVal)
-			setVal(nextV)
-			saveConfig()
+		pill.MouseButton1Click:Connect(function()
+			onToggle()
 			sync()
 			if refreshUiFn then
 				refreshUiFn()
@@ -1074,131 +1309,299 @@ local function buildDiscreteUI()
 		end)
 
 		table.insert(updaters, sync)
+		table.insert(searchableRows, {
+			frame = card,
+			keywords = string.lower(titleText .. " " .. descText),
+		})
+		sync()
+		return card
+	end
+
+	local function addRayfieldSlider(parent, labelText, getVal, setVal, step, minVal, maxVal, fmt)
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -4, 0, 42)
+		card.BackgroundColor3 = RAYFIELD_ELEVATED
+		card.BorderSizePixel = 0
+		card.Parent = parent
+		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -86, 0, 16)
+		lbl.Position = UDim2.fromOffset(10, 4)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = RAYFIELD_TEXT
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = card
+
+		local valBadge = Instance.new("TextLabel")
+		valBadge.Size = UDim2.fromOffset(68, 16)
+		valBadge.Position = UDim2.new(1, -78, 0, 4)
+		valBadge.BackgroundTransparency = 1
+		valBadge.TextColor3 = RAYFIELD_ACCENT
+		valBadge.Font = Enum.Font.Code
+		valBadge.TextSize = 11
+		valBadge.TextXAlignment = Enum.TextXAlignment.Right
+		valBadge.Parent = card
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, -20, 0, 6)
+		track.Position = UDim2.fromOffset(10, 26)
+		track.BackgroundColor3 = RAYFIELD_BORDER
+		track.Text = ""
+		track.BorderSizePixel = 0
+		track.Parent = card
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BackgroundColor3 = RAYFIELD_ACCENT
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.Position = UDim2.new(0, -6, 0.5, -6)
+		knob.BackgroundColor3 = RAYFIELD_TEXT
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		local function quantize(rawVal)
+			local clamped = math.clamp(rawVal, minVal, maxVal)
+			if step and step > 0 then
+				local snapped = minVal + math.floor(((clamped - minVal) / step) + 0.5) * step
+				return math.clamp(tonumber(string.format("%.4f", snapped)) or snapped, minVal, maxVal)
+			end
+			return clamped
+		end
+
+		local function sync()
+			local v = getVal()
+			local span = math.max(0.0001, maxVal - minVal)
+			local ratio = math.clamp((v - minVal) / span, 0, 1)
+			lbl.Text = labelText
+			valBadge.Text = string.format(fmt or "%g", v)
+			fill.Size = UDim2.new(ratio, 0, 1, 0)
+			knob.Position = UDim2.new(ratio, -6, 0.5, -6)
+		end
+
+		local sliding = false
+		local function updateFromX(mouseX)
+			local absPos = track.AbsolutePosition.X
+			local absW = math.max(1, track.AbsoluteSize.X)
+			local r = math.clamp((mouseX - absPos) / absW, 0, 1)
+			local nextV = quantize(minVal + (r * (maxVal - minVal)))
+			setVal(nextV)
+			saveConfig()
+			sync()
+			if refreshUiFn then
+				refreshUiFn()
+			end
+		end
+
+		track.MouseButton1Down:Connect(function(x)
+			sliding = true
+			updateFromX(x)
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if sliding and input.UserInputType == Enum.UserInputType.MouseMovement then
+				updateFromX(input.Position.X)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				sliding = false
+			end
+		end)
+
+		table.insert(updaters, sync)
+		table.insert(searchableRows, {
+			frame = card,
+			keywords = string.lower(labelText),
+		})
 		sync()
 	end
 
-	local function addAction(parent, text, onClick)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, -4, 0, 26)
-		b.BackgroundColor3 = Color3.fromRGB(34, 42, 54)
-		b.TextColor3 = Color3.fromRGB(235, 242, 252)
-		b.Font = Enum.Font.Code
-		b.TextSize = 11
-		b.Text = text
-		b.BorderSizePixel = 0
-		b.Parent = parent
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-		b.MouseButton1Click:Connect(onClick)
-		return b
+	local function addRayfieldButton(parent, labelText, subText, accentColor, onClick)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -4, 0, 32)
+		btn.BackgroundColor3 = accentColor or RAYFIELD_ELEVATED
+		btn.TextColor3 = RAYFIELD_TEXT
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 11
+		btn.Text = subText and (labelText .. "  •  " .. subText) or labelText
+		btn.BorderSizePixel = 0
+		btn.Parent = parent
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+		btn.MouseButton1Click:Connect(onClick)
+		table.insert(searchableRows, {
+			frame = btn,
+			keywords = string.lower(labelText .. " " .. (subText or "")),
+		})
+		return btn
 	end
 
 	-- Bot Tab
-	addAction(pages.Bot, "Enable Bot Mode", function() setMode("Bot") end)
-	addStepper(pages.Bot, "Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
-	addStepper(pages.Bot, "Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
-	addStepper(pages.Bot, "Miss %", function() return settings.missChancePerNote end, function(v) settings.missChancePerNote = v end, 1, 0, 25, "%d%%")
+	addRayfieldToggle(pages.Bot, "Bot Autoplay", "Automatic lane timing", function() return settings.mode == "Bot" end, function() setMode("Bot") end)
+	addRayfieldSlider(pages.Bot, "Hit Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
+	addRayfieldSlider(pages.Bot, "Timing Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
+	addRayfieldSlider(pages.Bot, "Miss Chance", function() return settings.missChancePerNote end, function(v) settings.missChancePerNote = v end, 1, 0, 25, "%d%%")
 
 	-- Assist Tab
-	addAction(pages.Assist, "Enable Assist Buffer Mode", function() setMode("Assist") end)
-	addStepper(pages.Assist, "Target Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
-	addStepper(pages.Assist, "Buffer Window", function() return settings.assistBufferWindowMs end, function(v) settings.assistBufferWindowMs = v end, 5, 40, 240, "%dms")
-	addStepper(pages.Assist, "Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
+	addRayfieldToggle(pages.Assist, "Assist Buffer", "Buffers manual key presses", function() return settings.mode == "Assist" end, function() setMode("Assist") end)
+	addRayfieldSlider(pages.Assist, "Target Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
+	addRayfieldSlider(pages.Assist, "Buffer Window", function() return settings.assistBufferWindowMs end, function(v) settings.assistBufferWindowMs = v end, 5, 40, 240, "%dms")
+	addRayfieldSlider(pages.Assist, "Timing Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
 
 	-- Human Tab
-	addAction(pages.Human, "Enable Human Auto Mode", function() setMode("Human") end)
-	addStepper(pages.Human, "Range Min", function() return settings.humanMinMs end, function(v)
+	addRayfieldToggle(pages.Human, "Human Simulation", "Range timing & stamina drain", function() return settings.mode == "Human" end, function() setMode("Human") end)
+	addRayfieldSlider(pages.Human, "Range Min", function() return settings.humanMinMs end, function(v)
 		settings.humanMinMs = v
 		if settings.humanMaxMs < v then settings.humanMaxMs = v end
 	end, 1, -100, 120, "%+dms")
-	addStepper(pages.Human, "Range Max", function() return settings.humanMaxMs end, function(v)
+	addRayfieldSlider(pages.Human, "Range Max", function() return settings.humanMaxMs end, function(v)
 		settings.humanMaxMs = v
 		if settings.humanMinMs > v then settings.humanMinMs = v end
 	end, 1, -100, 120, "%+dms")
-	addStepper(pages.Human, "Stamina Drain", function() return settings.staminaDrainPerHit end, function(v) settings.staminaDrainPerHit = v end, 0.2, 0, 10, "%.1f%%")
-	addStepper(pages.Human, "Stamina Regen", function() return settings.staminaRegenPerSec end, function(v) settings.staminaRegenPerSec = v end, 1, 0, 30, "%.0f%%/s")
-	addStepper(pages.Human, "Fatigue Spread", function() return settings.fatigueExtraMs end, function(v) settings.fatigueExtraMs = v end, 1, 0, 60, "%dms")
-	addAction(pages.Human, "Recover Stamina (100%)", function()
+	addRayfieldSlider(pages.Human, "Stamina Drain", function() return settings.staminaDrainPerHit end, function(v) settings.staminaDrainPerHit = v end, 0.2, 0, 10, "%.1f%%")
+	addRayfieldSlider(pages.Human, "Stamina Regen", function() return settings.staminaRegenPerSec end, function(v) settings.staminaRegenPerSec = v end, 1, 0, 30, "%.0f%%/s")
+	addRayfieldSlider(pages.Human, "Fatigue Spread", function() return settings.fatigueExtraMs end, function(v) settings.fatigueExtraMs = v end, 1, 0, 60, "%dms")
+	addRayfieldButton(pages.Human, "Restore Stamina", "Set to 100%", RAYFIELD_ACCENT_SOFT, function()
 		nerves.stamina = 100
 		if refreshUiFn then refreshUiFn() end
 	end)
 
 	-- Keys Tab
 	for i, lane in ipairs(LANES) do
-		local kBtn = addAction(pages.Keys, "", function()
+		local kBtn = addRayfieldButton(pages.Keys, "Lane " .. i .. " Key", lane.key, RAYFIELD_ELEVATED, function()
 			listeningTarget = { kind = "lane", index = i }
 			if refreshUiFn then refreshUiFn() end
 		end)
 		table.insert(updaters, function()
 			if listeningTarget and listeningTarget.kind == "lane" and listeningTarget.index == i then
-				kBtn.Text = string.format("Lane %d: [PRESS KEY]", i)
+				kBtn.Text = "Lane " .. i .. " Key  •  [PRESS KEY]"
 			else
-				kBtn.Text = string.format("Lane %d: [%s] (Tap to Bind)", i, lane.key)
+				kBtn.Text = "Lane " .. i .. " Key  •  [" .. lane.key .. "]"
 			end
 		end)
 	end
 
-	local toggleKeyBtn = addAction(pages.Keys, "", function()
+	local toggleKeyBtn = addRayfieldButton(pages.Keys, "UI Toggle Key", settings.uiToggleKey, RAYFIELD_ELEVATED, function()
 		listeningTarget = { kind = "uiToggle" }
 		if refreshUiFn then refreshUiFn() end
 	end)
 	table.insert(updaters, function()
 		if listeningTarget and listeningTarget.kind == "uiToggle" then
-			toggleKeyBtn.Text = "UI Toggle Key: [PRESS KEY]"
+			toggleKeyBtn.Text = "UI Toggle Key  •  [PRESS KEY]"
 		else
-			toggleKeyBtn.Text = string.format("UI Toggle Key: [%s] (Hide/Show)", settings.uiToggleKey)
+			toggleKeyBtn.Text = "UI Toggle Key  •  [" .. settings.uiToggleKey .. "]"
 		end
 	end)
 
-	local footer = Instance.new("Frame")
-	footer.Size = UDim2.new(1, -16, 0, 26)
-	footer.Position = UDim2.new(0, 8, 1, -34)
-	footer.BackgroundTransparency = 1
-	footer.Parent = win
+	-- Config Tab (Share / Export / Import / Save / Reset)
+	local shareBox = Instance.new("TextBox")
+	shareBox.Size = UDim2.new(1, -4, 0, 56)
+	shareBox.BackgroundColor3 = RAYFIELD_BG
+	shareBox.TextColor3 = RAYFIELD_TEXT
+	shareBox.PlaceholderColor3 = RAYFIELD_MUTED
+	shareBox.PlaceholderText = "Paste R4K1:... or JSON config here to import"
+	shareBox.Text = exportConfigString()
+	shareBox.MultiLine = true
+	shareBox.TextWrapped = true
+	shareBox.ClearTextOnFocus = false
+	shareBox.Font = Enum.Font.Code
+	shareBox.TextSize = 10
+	shareBox.TextXAlignment = Enum.TextXAlignment.Left
+	shareBox.TextYAlignment = Enum.TextYAlignment.Top
+	shareBox.BorderSizePixel = 0
+	shareBox.Parent = pages.Config
+	Instance.new("UICorner", shareBox).CornerRadius = UDim.new(0, 7)
+	local shareStroke = Instance.new("UIStroke")
+	shareStroke.Color = RAYFIELD_BORDER
+	shareStroke.Thickness = 1
+	shareStroke.Parent = shareBox
+	table.insert(searchableRows, {
+		frame = shareBox,
+		keywords = "share export import code config string",
+	})
 
-	local saveBtn = Instance.new("TextButton")
-	saveBtn.Size = UDim2.new(0.5, -3, 1, 0)
-	saveBtn.Position = UDim2.fromOffset(0, 0)
-	saveBtn.BackgroundColor3 = Color3.fromRGB(32, 46, 62)
-	saveBtn.TextColor3 = Color3.fromRGB(185, 220, 255)
-	saveBtn.Font = Enum.Font.Code
-	saveBtn.TextSize = 11
-	saveBtn.Text = "Save Config"
-	saveBtn.BorderSizePixel = 0
-	saveBtn.Parent = footer
-	Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 5)
-	saveBtn.MouseButton1Click:Connect(function()
-		saveConfig()
-		saveBtn.Text = "Saved"
-		task.delay(0.8, function()
-			if saveBtn and saveBtn.Parent then saveBtn.Text = "Save Config" end
-		end)
+	local shareStatusLbl = Instance.new("TextLabel")
+	shareStatusLbl.Size = UDim2.new(1, -4, 0, 16)
+	shareStatusLbl.BackgroundTransparency = 1
+	shareStatusLbl.Text = "Ready to share or import"
+	shareStatusLbl.TextColor3 = RAYFIELD_MUTED
+	shareStatusLbl.Font = Enum.Font.Code
+	shareStatusLbl.TextSize = 10
+	shareStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	shareStatusLbl.Parent = pages.Config
+
+	local shareBtnRow = Instance.new("Frame")
+	shareBtnRow.Size = UDim2.new(1, -4, 0, 32)
+	shareBtnRow.BackgroundTransparency = 1
+	shareBtnRow.Parent = pages.Config
+
+	local exportCopyBtn = Instance.new("TextButton")
+	exportCopyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+	exportCopyBtn.Position = UDim2.fromOffset(0, 0)
+	exportCopyBtn.BackgroundColor3 = RAYFIELD_ACCENT_SOFT
+	exportCopyBtn.TextColor3 = RAYFIELD_TEXT
+	exportCopyBtn.Font = Enum.Font.GothamBold
+	exportCopyBtn.TextSize = 11
+	exportCopyBtn.Text = "Copy Share Code"
+	exportCopyBtn.BorderSizePixel = 0
+	exportCopyBtn.Parent = shareBtnRow
+	Instance.new("UICorner", exportCopyBtn).CornerRadius = UDim.new(0, 7)
+
+	local importApplyBtn = Instance.new("TextButton")
+	importApplyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+	importApplyBtn.Position = UDim2.new(0.5, 3, 0, 0)
+	importApplyBtn.BackgroundColor3 = RAYFIELD_ELEVATED
+	importApplyBtn.TextColor3 = RAYFIELD_TEXT
+	importApplyBtn.Font = Enum.Font.GothamBold
+	importApplyBtn.TextSize = 11
+	importApplyBtn.Text = "Import Code"
+	importApplyBtn.BorderSizePixel = 0
+	importApplyBtn.Parent = shareBtnRow
+	Instance.new("UICorner", importApplyBtn).CornerRadius = UDim.new(0, 7)
+
+	exportCopyBtn.MouseButton1Click:Connect(function()
+		local code = exportConfigString()
+		shareBox.Text = code
+		local copied = copyToClipboard(code)
+		shareStatusLbl.Text = copied and "Copied share code to clipboard" or "Generated code (select box to copy)"
+		shareStatusLbl.TextColor3 = RAYFIELD_OK
 	end)
 
-	local resetBtn = Instance.new("TextButton")
-	resetBtn.Size = UDim2.new(0.5, -3, 1, 0)
-	resetBtn.Position = UDim2.new(0.5, 3, 0, 0)
-	resetBtn.BackgroundColor3 = Color3.fromRGB(48, 30, 34)
-	resetBtn.TextColor3 = Color3.fromRGB(245, 190, 195)
-	resetBtn.Font = Enum.Font.Code
-	resetBtn.TextSize = 11
-	resetBtn.Text = "Reset Config"
-	resetBtn.BorderSizePixel = 0
-	resetBtn.Parent = footer
-	Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0, 5)
-	resetBtn.MouseButton1Click:Connect(resetDefaults)
+	importApplyBtn.MouseButton1Click:Connect(function()
+		local ok, msg = importConfigString(shareBox.Text)
+		shareStatusLbl.Text = msg
+		shareStatusLbl.TextColor3 = ok and RAYFIELD_OK or RAYFIELD_WARN
+		if ok then
+			shareBox.Text = exportConfigString()
+		end
+	end)
+
+	addRayfieldButton(pages.Config, "Save Config", "Write to disk & memory", RAYFIELD_ELEVATED, function()
+		saveConfig()
+		shareStatusLbl.Text = "Config saved"
+		shareStatusLbl.TextColor3 = RAYFIELD_OK
+	end)
+
+	addRayfieldButton(pages.Config, "Reset Defaults", "Restore stock binds & settings", Color3.fromRGB(66, 32, 38), function()
+		resetDefaults()
+		shareBox.Text = exportConfigString()
+		shareStatusLbl.Text = "Reset to defaults"
+		shareStatusLbl.TextColor3 = RAYFIELD_WARN
+	end)
 
 	refreshUiFn = function()
 		local isRun = runtime.running and runtime.active
-		runBtn.Text = isRun and "RUN" or "PAUSED"
-		runBtn.BackgroundColor3 = isRun and Color3.fromRGB(32, 68, 48) or Color3.fromRGB(72, 36, 36)
-		runBtn.TextColor3 = isRun and Color3.fromRGB(170, 245, 200) or Color3.fromRGB(250, 180, 180)
-		statusLbl.Text = string.format(
-			"%s | %s | %+dms | STM %.0f%%",
-			isRun and "ON" or "OFF",
-			string.upper(settings.mode),
-			settings.earlyMs,
-			nerves.stamina
-		)
+		runBtn.Text = isRun and "ACTIVE" or "PAUSED"
+		runBtn.TextColor3 = isRun and RAYFIELD_OK or RAYFIELD_WARN
+		subPill.Text = string.format("%s  |  %+dms  |  STM %.0f%%", string.upper(settings.mode), settings.earlyMs, nerves.stamina)
 		for _, fn in ipairs(updaters) do
 			fn()
 		end
@@ -1208,4 +1611,4 @@ local function buildDiscreteUI()
 	refreshUiFn()
 end
 
-buildDiscreteUI()
+buildRayfieldUI()
