@@ -1,0 +1,1612 @@
+
+--   Lane 1: Pos 0,0 0,0     / Size 0,149 1,0
+--   Lane 2: Pos 0,149 0,0   / Size 0,150 1,0
+--   Lane 3: Pos 0,299 0,0   / Size 0,149 1,0
+--   Lane 4: Pos 0,448 0,0   / Size 0,150 1,0
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local VirtualInputManager = nil
+pcall(function()
+	VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local CONTAINER_POS = Vector2.new(960, 512)
+local NOTE_WIDTH = 137
+local MIN_NOTE_HEIGHT = 137
+local LONG_NOTE_HEIGHT_RATIO = 1.35
+local LANE_RECEPTOR_Y = 745
+local LANE_RECEPTOR_HEIGHT = 279
+local SIZE_TOLERANCE = 2
+local POS_TOLERANCE = 3
+local SCALE_TOLERANCE = 0.02
+local DEFAULT_SPEED_PX_PER_SEC = 1100
+
+local CONFIG_FOLDER = "RhythmController4K"
+local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
+local SHARE_PREFIX = "R4K1:"
+local memoryConfig = nil
+
+local DEFAULT_LANES = {
+	{ index = 1, key = "D", keyCode = Enum.KeyCode.D, posX = 0, width = 149, receptorX = 0 },
+	{ index = 2, key = "F", keyCode = Enum.KeyCode.F, posX = 149, width = 150, receptorX = 149 },
+	{ index = 3, key = "J", keyCode = Enum.KeyCode.J, posX = 299, width = 149, receptorX = 298 },
+	{ index = 4, key = "K", keyCode = Enum.KeyCode.K, posX = 448, width = 150, receptorX = 448 },
+}
+
+local LANES = {
+	{ index = 1, key = "D", keyCode = Enum.KeyCode.D, posX = 0, width = 149, receptorX = 0 },
+	{ index = 2, key = "F", keyCode = Enum.KeyCode.F, posX = 149, width = 150, receptorX = 149 },
+	{ index = 3, key = "J", keyCode = Enum.KeyCode.J, posX = 299, width = 149, receptorX = 298 },
+	{ index = 4, key = "K", keyCode = Enum.KeyCode.K, posX = 448, width = 150, receptorX = 448 },
+}
+
+local SYMBOL_ALIASES = {
+	[";"] = Enum.KeyCode.Semicolon,
+	["."] = Enum.KeyCode.Period,
+	[","] = Enum.KeyCode.Comma,
+	["/"] = Enum.KeyCode.Slash,
+	["'"] = Enum.KeyCode.Quote,
+	["-"] = Enum.KeyCode.Minus,
+	["="] = Enum.KeyCode.Equals,
+	["["] = Enum.KeyCode.LeftBracket,
+	["]"] = Enum.KeyCode.RightBracket,
+	["\\"] = Enum.KeyCode.BackSlash,
+	["SPACE"] = Enum.KeyCode.Space,
+}
+
+local KEYCODE_TO_LANE = {}
+
+local function rebuildKeybindMap()
+	table.clear(KEYCODE_TO_LANE)
+	for _, lane in ipairs(LANES) do
+		if lane.keyCode then
+			KEYCODE_TO_LANE[lane.keyCode] = lane
+		end
+	end
+end
+
+local DEFAULT_SETTINGS = {
+	mode = "Bot",
+	earlyMs = -25,
+	timingJitterMs = 10,
+	missChancePerNote = 4,
+	assistBufferWindowMs = 130,
+	humanMinMs = 25,
+	humanMaxMs = 50,
+	staminaDrainPerHit = 1.6,
+	staminaRegenPerSec = 9,
+	fatigueExtraMs = 25,
+	fatigueExtraMissPct = 12,
+	tapHoldSec = 0.045,
+	repressCooldown = 0.015,
+	uiToggleKey = "RightShift",
+}
+
+local settings = {}
+for k, v in pairs(DEFAULT_SETTINGS) do
+	settings[k] = v
+end
+
+local uiToggleKeyCode = Enum.KeyCode.RightShift
+
+local runtime = {
+	running = false,
+	active = true,
+	uiVisible = true,
+}
+
+local nerves = {
+	stamina = 100,
+}
+
+local hitNotes = setmetatable({}, { __mode = "k" })
+local lastNoteLane = setmetatable({}, { __mode = "k" })
+local lastNotePos = setmetatable({}, { __mode = "k" })
+local heldLanes = {}      -- [lane.key] = { note, keyCode, laneImg, lane }
+local timedReleases = {}  -- [lane.key] = { releaseAt, keyCode, laneImg }
+local queuedInputs = {}
+local lastPressAt = {}
+local measuredSpeed = DEFAULT_SPEED_PX_PER_SEC
+local listeningTarget = nil
+local mapStats = { seen = 0, hit = 0, skipped = 0 }
+
+local refreshUiFn = nil
+local uiScreenGui = nil
+
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_LOOKUP = {}
+for i = 1, #B64_CHARS do
+	B64_LOOKUP[string.sub(B64_CHARS, i, i)] = i - 1
+end
+
+local function base64Encode(data)
+	local out = {}
+	local len = #data
+	for i = 1, len, 3 do
+		local b1 = string.byte(data, i)
+		local b2 = (i + 1 <= len) and string.byte(data, i + 1) or 0
+		local b3 = (i + 2 <= len) and string.byte(data, i + 2) or 0
+		local n = bit32.bor(bit32.lshift(b1, 16), bit32.lshift(b2, 8), b3)
+
+		local c1 = bit32.band(bit32.rshift(n, 18), 63) + 1
+		local c2 = bit32.band(bit32.rshift(n, 12), 63) + 1
+		local c3 = bit32.band(bit32.rshift(n, 6), 63) + 1
+		local c4 = bit32.band(n, 63) + 1
+
+		table.insert(out, string.sub(B64_CHARS, c1, c1))
+		table.insert(out, string.sub(B64_CHARS, c2, c2))
+		table.insert(out, (i + 1 <= len) and string.sub(B64_CHARS, c3, c3) or "=")
+		table.insert(out, (i + 2 <= len) and string.sub(B64_CHARS, c4, c4) or "=")
+	end
+	return table.concat(out)
+end
+
+local function base64Decode(str)
+	local cleaned = string.gsub(tostring(str or ""), "[^A-Za-z0-9+/=]", "")
+	if #cleaned == 0 or (#cleaned % 4) ~= 0 then
+		return nil
+	end
+	local out = {}
+	for i = 1, #cleaned, 4 do
+		local ch1 = string.sub(cleaned, i, i)
+		local ch2 = string.sub(cleaned, i + 1, i + 1)
+		local ch3 = string.sub(cleaned, i + 2, i + 2)
+		local ch4 = string.sub(cleaned, i + 3, i + 3)
+
+		local v1 = B64_LOOKUP[ch1]
+		local v2 = B64_LOOKUP[ch2]
+		if not v1 or not v2 then
+			return nil
+		end
+		local v3 = (ch3 == "=") and 0 or B64_LOOKUP[ch3]
+		local v4 = (ch4 == "=") and 0 or B64_LOOKUP[ch4]
+		if (ch3 ~= "=" and not v3) or (ch4 ~= "=" and not v4) then
+			return nil
+		end
+
+		local n = bit32.bor(
+			bit32.lshift(v1, 18),
+			bit32.lshift(v2, 12),
+			bit32.lshift(v3, 6),
+			v4
+		)
+		local b1 = bit32.band(bit32.rshift(n, 16), 255)
+		local b2 = bit32.band(bit32.rshift(n, 8), 255)
+		local b3 = bit32.band(n, 255)
+
+		table.insert(out, string.char(b1))
+		if ch3 ~= "=" then
+			table.insert(out, string.char(b2))
+		end
+		if ch4 ~= "=" then
+			table.insert(out, string.char(b3))
+		end
+	end
+	return table.concat(out)
+end
+
+local function near(a, b, tol)
+	return math.abs(a - b) <= (tol or 1)
+end
+
+local function parseKeyCode(inputText)
+	if typeof(inputText) == "EnumItem" and inputText.EnumType == Enum.KeyCode then
+		return inputText, inputText.Name
+	end
+	local cleaned = string.upper(string.gsub(tostring(inputText or ""), "%s+", ""))
+	if cleaned == "" then
+		return nil, nil
+	end
+	if SYMBOL_ALIASES[cleaned] then
+		local kc = SYMBOL_ALIASES[cleaned]
+		return kc, kc.Name
+	end
+	for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
+		if string.upper(item.Name) == cleaned then
+			return item, item.Name
+		end
+	end
+	return nil, nil
+end
+
+local function buildConfigPayload()
+	local binds = {}
+	for i, lane in ipairs(LANES) do
+		binds["lane" .. i] = lane.key
+	end
+	return {
+		mode = settings.mode,
+		earlyMs = settings.earlyMs,
+		timingJitterMs = settings.timingJitterMs,
+		missChancePerNote = settings.missChancePerNote,
+		assistBufferWindowMs = settings.assistBufferWindowMs,
+		humanMinMs = settings.humanMinMs,
+		humanMaxMs = settings.humanMaxMs,
+		staminaDrainPerHit = settings.staminaDrainPerHit,
+		staminaRegenPerSec = settings.staminaRegenPerSec,
+		fatigueExtraMs = settings.fatigueExtraMs,
+		fatigueExtraMissPct = settings.fatigueExtraMissPct,
+		tapHoldSec = settings.tapHoldSec,
+		repressCooldown = settings.repressCooldown,
+		uiToggleKey = settings.uiToggleKey,
+		keybinds = binds,
+	}
+end
+
+local function saveConfig()
+	local payload = buildConfigPayload()
+	memoryConfig = payload
+
+	if type(writefile) == "function" then
+		pcall(function()
+			if type(makefolder) == "function" then
+				local exists = false
+				if type(isfolder) == "function" then
+					local okF, resF = pcall(isfolder, CONFIG_FOLDER)
+					exists = okF and resF == true
+				end
+				if not exists then
+					pcall(makefolder, CONFIG_FOLDER)
+				end
+			end
+			writefile(CONFIG_FILE, HttpService:JSONEncode(payload))
+		end)
+	end
+end
+
+local function applyConfigTable(cfg)
+	if type(cfg) ~= "table" then
+		return
+	end
+	if cfg.mode == "Bot" or cfg.mode == "Assist" or cfg.mode == "Human" then
+		settings.mode = cfg.mode
+	end
+	for _, k in ipairs({
+		"earlyMs",
+		"timingJitterMs",
+		"missChancePerNote",
+		"assistBufferWindowMs",
+		"humanMinMs",
+		"humanMaxMs",
+		"staminaDrainPerHit",
+		"staminaRegenPerSec",
+		"fatigueExtraMs",
+		"fatigueExtraMissPct",
+		"tapHoldSec",
+		"repressCooldown",
+	}) do
+		if type(cfg[k]) == "number" then
+			settings[k] = cfg[k]
+		end
+	end
+
+	local kcToggle, nameToggle = parseKeyCode(cfg.uiToggleKey)
+	if kcToggle and nameToggle then
+		settings.uiToggleKey = nameToggle
+		uiToggleKeyCode = kcToggle
+	end
+
+	local binds = type(cfg.keybinds) == "table" and cfg.keybinds or cfg
+	for i, lane in ipairs(LANES) do
+		local kc, name = parseKeyCode(binds["lane" .. i])
+		if kc and name then
+			lane.key = name
+			lane.keyCode = kc
+		end
+	end
+	rebuildKeybindMap()
+end
+
+local function exportConfigString()
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(buildConfigPayload())
+	end)
+	if not ok or type(encoded) ~= "string" then
+		return ""
+	end
+	return SHARE_PREFIX .. base64Encode(encoded)
+end
+
+local function importConfigString(rawInput)
+	local trimmed = string.gsub(tostring(rawInput or ""), "^%s*(.-)%s*$", "%1")
+	if trimmed == "" then
+		return false, "Empty config string"
+	end
+
+	local jsonText = nil
+	if string.sub(trimmed, 1, #SHARE_PREFIX) == SHARE_PREFIX then
+		local payloadB64 = string.sub(trimmed, #SHARE_PREFIX + 1)
+		jsonText = base64Decode(payloadB64)
+		if not jsonText then
+			return false, "Invalid share code"
+		end
+	elseif string.sub(trimmed, 1, 1) == "{" then
+		jsonText = trimmed
+	else
+		jsonText = base64Decode(trimmed)
+		if not jsonText then
+			return false, "Unrecognized format"
+		end
+	end
+
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(jsonText)
+	end)
+	if not okDecode or type(decoded) ~= "table" then
+		return false, "Corrupt config data"
+	end
+
+	applyConfigTable(decoded)
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+	return true, "Imported & saved"
+end
+
+local function copyToClipboard(text)
+	if type(setclipboard) == "function" then
+		local ok = pcall(setclipboard, text)
+		if ok then
+			return true
+		end
+	end
+	if type(toclipboard) == "function" then
+		local ok = pcall(toclipboard, text)
+		if ok then
+			return true
+		end
+	end
+	return false
+end
+
+local function loadConfig()
+	local decoded = nil
+	if type(isfile) == "function" and type(readfile) == "function" then
+		pcall(function()
+			local okEx, exists = pcall(isfile, CONFIG_FILE)
+			if okEx and exists then
+				local okRd, raw = pcall(readfile, CONFIG_FILE)
+				if okRd and type(raw) == "string" and #raw > 0 then
+					decoded = HttpService:JSONDecode(raw)
+				end
+			end
+		end)
+	end
+
+	if type(decoded) ~= "table" and type(memoryConfig) == "table" then
+		decoded = memoryConfig
+	end
+
+	if type(decoded) == "table" then
+		applyConfigTable(decoded)
+	else
+		rebuildKeybindMap()
+	end
+end
+
+loadConfig()
+
+local function setUiVisible(visible)
+	runtime.uiVisible = visible and true or false
+	if uiScreenGui and uiScreenGui.Parent then
+		uiScreenGui.Enabled = runtime.uiVisible
+	end
+	if refreshUiFn then
+		refreshUiFn()
+	end
+end
+
+local function isSliderOrControlFrame(obj)
+	local cur = obj
+	while cur and cur ~= game do
+		local lower = string.lower(cur.Name)
+		if string.find(lower, "slider", 1, true)
+			or string.find(lower, "thumb", 1, true)
+			or string.find(lower, "knob", 1, true)
+			or string.find(lower, "track", 1, true)
+			or string.find(lower, "scroll", 1, true)
+			or string.find(lower, "setting", 1, true)
+			or string.find(lower, "config", 1, true)
+			or string.find(lower, "volume", 1, true)
+			or string.find(lower, "bar", 1, true) then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function hasCornerRadiusHalfZero(frameObj)
+	if not frameObj then
+		return false
+	end
+	for _, desc in ipairs(frameObj:GetDescendants()) do
+		if desc:IsA("UICorner") then
+			local r = desc.CornerRadius
+			if near(r.Scale, 0.5, SCALE_TOLERANCE) and near(r.Offset, 0, 0.5) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isTrueLongNote(noteFrame)
+	if not noteFrame then
+		return false
+	end
+	if hasCornerRadiusHalfZero(noteFrame) then
+		return true
+	end
+	if noteFrame.AbsoluteSize.Y > (NOTE_WIDTH * LONG_NOTE_HEIGHT_RATIO) then
+		return true
+	end
+	return false
+end
+
+local function isNoteActive(noteFrame)
+	return noteFrame ~= nil
+		and noteFrame.Parent ~= nil
+		and noteFrame.Visible == true
+		and noteFrame:IsDescendantOf(game)
+end
+
+local function findContainer()
+	local rhythmGui = playerGui:FindFirstChild("RhythmGui")
+	if not rhythmGui then
+		return nil
+	end
+	local direct = rhythmGui:FindFirstChild("Frame") and rhythmGui.Frame:FindFirstChild("Frame")
+	if direct and direct:IsA("Frame") then
+		return direct
+	end
+	for _, obj in ipairs(rhythmGui:GetDescendants()) do
+		if obj:IsA("Frame")
+			and near(obj.Position.X.Offset, CONTAINER_POS.X, POS_TOLERANCE)
+			and near(obj.Position.Y.Offset, CONTAINER_POS.Y, POS_TOLERANCE) then
+			return obj
+		end
+	end
+	return nil
+end
+
+local function findLaneReceptor(container, lane)
+	if not container or not lane then
+		return nil
+	end
+	for _, obj in ipairs(container:GetDescendants()) do
+		if obj:IsA("ImageLabel")
+			and near(obj.Position.X.Offset, lane.receptorX, POS_TOLERANCE)
+			and near(obj.Position.Y.Offset, LANE_RECEPTOR_Y, POS_TOLERANCE)
+			and near(obj.Size.X.Offset, lane.width, SIZE_TOLERANCE)
+			and near(obj.Size.Y.Offset, LANE_RECEPTOR_HEIGHT, SIZE_TOLERANCE) then
+			return obj
+		end
+	end
+	return nil
+end
+
+local function getLaneBoundsPx(container, lane)
+	local cPos = container.AbsolutePosition
+	local cSize = container.AbsoluteSize
+	local scaleX = (cSize.X > 0) and (cSize.X / 600) or 1
+	local left = cPos.X + (lane.posX * scaleX)
+	local right = left + (lane.width * scaleX)
+	local receptor = findLaneReceptor(container, lane)
+	local topY, bottomY
+	if receptor then
+		local rPos, rSize = receptor.AbsolutePosition, receptor.AbsoluteSize
+		topY = rPos.Y
+		bottomY = rPos.Y + rSize.Y
+	else
+		local scaleY = (cSize.Y > 0) and (cSize.Y / 1080) or 1
+		topY = cPos.Y + (LANE_RECEPTOR_Y * scaleY)
+		bottomY = topY + (LANE_RECEPTOR_HEIGHT * scaleY)
+	end
+	return left, right, topY, bottomY
+end
+
+local function detectLaneForNote(container, noteFrame)
+	local nPos, nSize = noteFrame.AbsolutePosition, noteFrame.AbsoluteSize
+	local centerX = nPos.X + (nSize.X * 0.5)
+	for _, lane in ipairs(LANES) do
+		local left, right = getLaneBoundsPx(container, lane)
+		if centerX >= left and centerX <= right then
+			return lane
+		end
+	end
+	return nil
+end
+
+local function isNoteFrame(obj, container)
+	if obj == container or not obj:IsA("Frame") or not obj.Visible then
+		return false
+	end
+	if isSliderOrControlFrame(obj) then
+		return false
+	end
+	local sx = obj.Size.X.Offset
+	local sy = obj.Size.Y.Offset
+	if near(sx, NOTE_WIDTH, SIZE_TOLERANCE) and sy >= (MIN_NOTE_HEIGHT - SIZE_TOLERANCE) then
+		return true
+	end
+	if hasCornerRadiusHalfZero(obj) and sy >= 40 then
+		return true
+	end
+	return false
+end
+
+local function setKeyDown(keyCode, down)
+	if VirtualInputManager and keyCode then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(down, keyCode, false, game)
+		end)
+	end
+end
+
+local function setLaneHighlight(laneImg, active)
+	if not laneImg or not laneImg.Parent then
+		return
+	end
+	pcall(function()
+		TweenService:Create(laneImg, TweenInfo.new(0.05, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			ImageColor3 = active and Color3.fromRGB(170, 225, 255) or Color3.fromRGB(255, 255, 255),
+		}):Play()
+	end)
+end
+
+local function releaseLaneNow(laneKey, keyCode, laneImg)
+	heldLanes[laneKey] = nil
+	timedReleases[laneKey] = nil
+	setKeyDown(keyCode, false)
+	setLaneHighlight(laneImg, false)
+end
+
+local function releaseAllHolds()
+	table.clear(queuedInputs)
+	for key, hold in pairs(heldLanes) do
+		releaseLaneNow(key, hold.keyCode, hold.laneImg)
+	end
+	for key, tr in pairs(timedReleases) do
+		releaseLaneNow(key, tr.keyCode, tr.laneImg)
+	end
+end
+
+local function setMode(newMode)
+	settings.mode = newMode
+	table.clear(queuedInputs)
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+end
+
+local function setRunningActive(isActive)
+	runtime.active = isActive and true or false
+	if not runtime.active then
+		releaseAllHolds()
+	end
+	if refreshUiFn then
+		refreshUiFn()
+	end
+end
+
+local function setUiToggleKey(keyInput)
+	local kc, name = parseKeyCode(keyInput)
+	if not kc or not name then
+		return false
+	end
+	settings.uiToggleKey = name
+	uiToggleKeyCode = kc
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+	return true
+end
+
+local function setLaneKey(laneIndex, keyInput)
+	local lane = LANES[laneIndex]
+	if not lane then
+		return false
+	end
+	local kc, name = parseKeyCode(keyInput)
+	if not kc then
+		return false
+	end
+
+	if heldLanes[lane.key] then
+		local hold = heldLanes[lane.key]
+		releaseLaneNow(lane.key, hold.keyCode, hold.laneImg)
+	end
+	if timedReleases[lane.key] then
+		local tr = timedReleases[lane.key]
+		releaseLaneNow(lane.key, tr.keyCode, tr.laneImg)
+	end
+
+	lane.key = name
+	lane.keyCode = kc
+	rebuildKeybindMap()
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+	return true
+end
+
+local function resetDefaults()
+	for k, v in pairs(DEFAULT_SETTINGS) do
+		settings[k] = v
+	end
+	uiToggleKeyCode = Enum.KeyCode.RightShift
+	for i, dLane in ipairs(DEFAULT_LANES) do
+		LANES[i].key = dLane.key
+		LANES[i].keyCode = dLane.keyCode
+		LANES[i].posX = dLane.posX
+		LANES[i].width = dLane.width
+		LANES[i].receptorX = dLane.receptorX
+	end
+	nerves.stamina = 100
+	rebuildKeybindMap()
+	saveConfig()
+	if refreshUiFn then
+		refreshUiFn()
+	end
+end
+
+local function getFatigueRatio()
+	return math.clamp(1 - (nerves.stamina / 100), 0, 1)
+end
+
+local function sampleJitteredOffsetMs(baseMs)
+	local jitter = settings.timingJitterMs
+	if jitter <= 0 then
+		return baseMs
+	end
+	return baseMs + ((math.random() * 2 - 1) * jitter)
+end
+
+local function sampleHumanRangeMs()
+	local fatigue = getFatigueRatio()
+	local low = math.min(settings.humanMinMs, settings.humanMaxMs)
+	local high = math.max(settings.humanMinMs, settings.humanMaxMs) + (fatigue * settings.fatigueExtraMs)
+	local baseSample = (low == high) and low or (low + (math.random() * (high - low)))
+	return sampleJitteredOffsetMs(baseSample)
+end
+
+local function shouldSkipNote(noteFrame, isHumanMode)
+	if not noteFrame then
+		return false
+	end
+	local effectiveMissPct = settings.missChancePerNote
+	if isHumanMode then
+		effectiveMissPct = effectiveMissPct + (getFatigueRatio() * settings.fatigueExtraMissPct)
+	end
+	if effectiveMissPct <= 0 then
+		return false
+	end
+	mapStats.seen += 1
+	if (math.random() * 100) < effectiveMissPct then
+		hitNotes[noteFrame] = true
+		mapStats.skipped += 1
+		return true
+	end
+	return false
+end
+
+local function engageLaneInput(lane, laneImg, noteFrame, isHumanMode)
+	if noteFrame then
+		if hitNotes[noteFrame] then
+			return
+		end
+		hitNotes[noteFrame] = true
+		mapStats.hit += 1
+		if isHumanMode then
+			nerves.stamina = math.max(0, nerves.stamina - settings.staminaDrainPerHit)
+		end
+	end
+
+	local now = os.clock()
+	local isLong = isTrueLongNote(noteFrame)
+
+	if timedReleases[lane.key] then
+		setKeyDown(lane.keyCode, false)
+		timedReleases[lane.key] = nil
+	end
+
+	if heldLanes[lane.key] and not isLong then
+		releaseLaneNow(lane.key, heldLanes[lane.key].keyCode, heldLanes[lane.key].laneImg)
+	end
+
+	if (now - (lastPressAt[lane.key] or 0)) < settings.repressCooldown then
+		return
+	end
+	lastPressAt[lane.key] = now
+
+	setKeyDown(lane.keyCode, true)
+	setLaneHighlight(laneImg, true)
+
+	if isLong and noteFrame then
+		heldLanes[lane.key] = {
+			note = noteFrame,
+			keyCode = lane.keyCode,
+			laneImg = laneImg,
+			lane = lane,
+		}
+	else
+		local holdSec = math.max(0.025, settings.tapHoldSec or 0.045)
+		timedReleases[lane.key] = {
+			releaseAt = now + holdSec,
+			keyCode = lane.keyCode,
+			laneImg = laneImg,
+		}
+	end
+end
+
+local function collectNotesByLane(container, dt)
+	local byLane = { {}, {}, {}, {} }
+
+	for _, obj in ipairs(container:GetDescendants()) do
+		if isNoteFrame(obj, container) then
+			local lane = detectLaneForNote(container, obj)
+			local prevLaneIdx = lastNoteLane[obj]
+			local absPos = obj.AbsolutePosition
+			local prevPos = lastNotePos[obj]
+			local dy = prevPos and (absPos.Y - prevPos.Y) or 0
+			local dx = prevPos and math.abs(absPos.X - prevPos.X) or 0
+
+			local snappedUp = prevPos and (dy < -12)
+			local laneSwitched = prevLaneIdx and lane and (prevLaneIdx ~= lane.index)
+			if snappedUp or laneSwitched then
+				hitNotes[obj] = nil
+				for laneKey, hold in pairs(heldLanes) do
+					if hold.note == obj then
+						releaseLaneNow(laneKey, hold.keyCode, hold.laneImg)
+					end
+				end
+			end
+
+			local isFallingNote = (prevPos == nil) or snappedUp or (dy > 0.25 and dy >= dx * 0.5)
+
+			if dt > 0 and prevPos and dy > 0 then
+				local instSpeed = dy / dt
+				if instSpeed > 100 and instSpeed < 6000 then
+					measuredSpeed = measuredSpeed * 0.85 + instSpeed * 0.15
+				end
+			end
+
+			lastNotePos[obj] = absPos
+			lastNoteLane[obj] = lane and lane.index or nil
+
+			if lane and isFallingNote and not hitNotes[obj] then
+				table.insert(byLane[lane.index], obj)
+			end
+		end
+	end
+
+	return byLane
+end
+
+local function getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
+	local _, _, topY, bottomY = getLaneBoundsPx(container, lane)
+	local hitLineY = (topY + ((bottomY - topY) * 0.5)) - shiftPx
+	local matched = {}
+
+	for _, note in ipairs(laneNotes) do
+		local nPos, nSize = note.AbsolutePosition, note.AbsoluteSize
+		local nTop = nPos.Y
+		local nBottom = nPos.Y + nSize.Y
+		if nTop <= (hitLineY + 26) and nBottom >= (hitLineY - 36) then
+			table.insert(matched, note)
+		end
+	end
+
+	return matched
+end
+
+runtime.running = true
+
+local lastUiRefresh = 0
+RunService.RenderStepped:Connect(function(dt)
+	local now = os.clock()
+
+	if dt > 0 and next(heldLanes) == nil and nerves.stamina < 100 then
+		nerves.stamina = math.min(100, nerves.stamina + (settings.staminaRegenPerSec * dt))
+	end
+
+	for laneKey, tr in pairs(timedReleases) do
+		if now >= tr.releaseAt then
+			releaseLaneNow(laneKey, tr.keyCode, tr.laneImg)
+		end
+	end
+
+	local container = findContainer()
+
+	for laneKey, hold in pairs(heldLanes) do
+		local shouldRelease = not isNoteActive(hold.note)
+		if not shouldRelease and container and hold.lane then
+			local _, _, topY, bottomY = getLaneBoundsPx(container, hold.lane)
+			local nPos = hold.note.AbsolutePosition
+			local prevPos = lastNotePos[hold.note]
+			if nPos.Y > (bottomY + 14) or (prevPos and nPos.Y < (prevPos.Y - 12)) or nPos.Y < (topY - 180) then
+				shouldRelease = true
+			end
+		end
+		if shouldRelease then
+			releaseLaneNow(laneKey, hold.keyCode, hold.laneImg)
+		end
+	end
+
+	if (now - lastUiRefresh) >= 0.25 then
+		lastUiRefresh = now
+		if refreshUiFn then
+			refreshUiFn()
+		end
+	end
+
+	if not runtime.active or not container then
+		return
+	end
+
+	local notesByLane = collectNotesByLane(container, dt)
+
+	if settings.mode == "Assist" then
+		for laneKey, buf in pairs(queuedInputs) do
+			if now > buf.expiresAt then
+				queuedInputs[laneKey] = nil
+			else
+				local lane = buf.lane
+				local laneNotes = notesByLane[lane.index]
+				local shiftPx = (buf.offsetMs / 1000) * measuredSpeed
+				local matched = getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
+				if #matched > 0 then
+					queuedInputs[laneKey] = nil
+					local chosen = matched[1]
+					if not shouldSkipNote(chosen, false) then
+						local receptorImg = findLaneReceptor(container, lane)
+						engageLaneInput(lane, receptorImg, chosen, false)
+					end
+				end
+			end
+		end
+		return
+	end
+
+	local isHuman = (settings.mode == "Human")
+	for _, lane in ipairs(LANES) do
+		local laneNotes = notesByLane[lane.index]
+		if #laneNotes > 0 then
+			local offsetMs = isHuman and sampleHumanRangeMs() or sampleJitteredOffsetMs(settings.earlyMs)
+			local shiftPx = (offsetMs / 1000) * measuredSpeed
+			local matched = getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
+			if #matched > 0 then
+				local receptorImg = findLaneReceptor(container, lane)
+				for _, note in ipairs(matched) do
+					if not shouldSkipNote(note, isHuman) then
+						engageLaneInput(lane, receptorImg, note, isHuman)
+					end
+				end
+			end
+		end
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if listeningTarget then
+		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+			local target = listeningTarget
+			listeningTarget = nil
+			if target.kind == "lane" then
+				setLaneKey(target.index, input.KeyCode)
+			elseif target.kind == "uiToggle" then
+				setUiToggleKey(input.KeyCode)
+			end
+		end
+		return
+	end
+
+	if input.KeyCode == uiToggleKeyCode and not UserInputService:GetFocusedTextBox() then
+		setUiVisible(not runtime.uiVisible)
+		return
+	end
+
+	if not runtime.active or gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+
+	local lane = KEYCODE_TO_LANE[input.KeyCode]
+	if not lane then
+		return
+	end
+
+	local container = findContainer()
+	local receptorImg = container and findLaneReceptor(container, lane) or nil
+	if receptorImg then
+		setLaneHighlight(receptorImg, true)
+	end
+
+	if settings.mode == "Assist" and container then
+		local notesByLane = collectNotesByLane(container, 0)
+		local laneNotes = notesByLane[lane.index]
+		local offsetMs = sampleJitteredOffsetMs(settings.earlyMs)
+		local shiftPx = (offsetMs / 1000) * measuredSpeed
+		local matched = getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
+		if #matched > 0 then
+			local chosen = matched[1]
+			if not shouldSkipNote(chosen, false) then
+				engageLaneInput(lane, receptorImg, chosen, false)
+			end
+			return
+		end
+		queuedInputs[lane.key] = {
+			lane = lane,
+			expiresAt = os.clock() + (settings.assistBufferWindowMs / 1000),
+			offsetMs = offsetMs,
+		}
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	local lane = KEYCODE_TO_LANE[input.KeyCode]
+	if not lane then
+		return
+	end
+	if not heldLanes[lane.key] then
+		local container = findContainer()
+		local receptorImg = container and findLaneReceptor(container, lane) or nil
+		setLaneHighlight(receptorImg, false)
+	end
+end)
+
+local function buildRayfieldUI()
+	local old = playerGui:FindFirstChild("RhythmRayfieldUI")
+	if old then
+		old:Destroy()
+	end
+	local legacy = playerGui:FindFirstChild("RhythmDiscreteUI")
+	if legacy then
+		legacy:Destroy()
+	end
+
+	local RAYFIELD_BG = Color3.fromRGB(18, 19, 24)
+	local RAYFIELD_SURFACE = Color3.fromRGB(25, 27, 34)
+	local RAYFIELD_ELEVATED = Color3.fromRGB(32, 35, 44)
+	local RAYFIELD_BORDER = Color3.fromRGB(45, 49, 62)
+	local RAYFIELD_ACCENT = Color3.fromRGB(92, 138, 255)
+	local RAYFIELD_ACCENT_SOFT = Color3.fromRGB(36, 52, 92)
+	local RAYFIELD_TEXT = Color3.fromRGB(238, 241, 248)
+	local RAYFIELD_MUTED = Color3.fromRGB(145, 152, 168)
+	local RAYFIELD_OK = Color3.fromRGB(72, 204, 138)
+	local RAYFIELD_WARN = Color3.fromRGB(235, 102, 112)
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "RhythmRayfieldUI"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 50
+	gui.Enabled = runtime.uiVisible
+	gui.Parent = playerGui
+	uiScreenGui = gui
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(470, 340)
+	win.Position = UDim2.fromOffset(36, 36)
+	win.BackgroundColor3 = RAYFIELD_BG
+	win.BorderSizePixel = 0
+	win.Active = true
+	win.Parent = gui
+	Instance.new("UICorner", win).CornerRadius = UDim.new(0, 10)
+
+	local winStroke = Instance.new("UIStroke")
+	winStroke.Color = RAYFIELD_BORDER
+	winStroke.Thickness = 1
+	winStroke.Parent = win
+
+	local topAccent = Instance.new("Frame")
+	topAccent.Size = UDim2.new(1, 0, 0, 2)
+	topAccent.Position = UDim2.fromOffset(0, 0)
+	topAccent.BackgroundColor3 = RAYFIELD_ACCENT
+	topAccent.BorderSizePixel = 0
+	topAccent.Parent = win
+	Instance.new("UICorner", topAccent).CornerRadius = UDim.new(0, 2)
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 42)
+	topBar.Position = UDim2.fromOffset(0, 2)
+	topBar.BackgroundColor3 = RAYFIELD_SURFACE
+	topBar.BorderSizePixel = 0
+	topBar.Parent = win
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 10)
+
+	local topBarFix = Instance.new("Frame")
+	topBarFix.Size = UDim2.new(1, 0, 0, 10)
+	topBarFix.Position = UDim2.new(0, 0, 1, -10)
+	topBarFix.BackgroundColor3 = RAYFIELD_SURFACE
+	topBarFix.BorderSizePixel = 0
+	topBarFix.Parent = topBar
+
+	local brandDot = Instance.new("Frame")
+	brandDot.Size = UDim2.fromOffset(8, 8)
+	brandDot.Position = UDim2.fromOffset(14, 17)
+	brandDot.BackgroundColor3 = RAYFIELD_ACCENT
+	brandDot.BorderSizePixel = 0
+	brandDot.Parent = topBar
+	Instance.new("UICorner", brandDot).CornerRadius = UDim.new(1, 0)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(0, 120, 1, 0)
+	titleLbl.Position = UDim2.fromOffset(28, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "Militia 4K"
+	titleLbl.TextColor3 = RAYFIELD_TEXT
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Parent = topBar
+
+	local subPill = Instance.new("TextLabel")
+	subPill.Size = UDim2.new(0, 185, 0, 22)
+	subPill.Position = UDim2.fromOffset(142, 10)
+	subPill.BackgroundColor3 = RAYFIELD_ELEVATED
+	subPill.TextColor3 = RAYFIELD_MUTED
+	subPill.Font = Enum.Font.Code
+	subPill.TextSize = 10
+	subPill.BorderSizePixel = 0
+	subPill.Parent = topBar
+	Instance.new("UICorner", subPill).CornerRadius = UDim.new(0, 6)
+
+	local runBtn = Instance.new("TextButton")
+	runBtn.Size = UDim2.fromOffset(66, 24)
+	runBtn.Position = UDim2.new(1, -104, 0, 9)
+	runBtn.BackgroundColor3 = RAYFIELD_ACCENT_SOFT
+	runBtn.TextColor3 = RAYFIELD_OK
+	runBtn.Font = Enum.Font.GothamBold
+	runBtn.TextSize = 10
+	runBtn.Text = "ACTIVE"
+	runBtn.BorderSizePixel = 0
+	runBtn.Parent = topBar
+	Instance.new("UICorner", runBtn).CornerRadius = UDim.new(0, 6)
+	runBtn.MouseButton1Click:Connect(function()
+		setRunningActive(not runtime.active)
+	end)
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(24, 24)
+	closeBtn.Position = UDim2.new(1, -32, 0, 9)
+	closeBtn.BackgroundColor3 = RAYFIELD_ELEVATED
+	closeBtn.TextColor3 = RAYFIELD_MUTED
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 11
+	closeBtn.Text = "×"
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Parent = topBar
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+	closeBtn.MouseButton1Click:Connect(function()
+		setUiVisible(false)
+	end)
+
+	local dragging, dragStart, startPos = false, nil, nil
+	topBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = win.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local d = input.Position - dragStart
+			win.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+
+	-- Left Sidebar (Rayfield Tab Rail + Search)
+	local sidebar = Instance.new("Frame")
+	sidebar.Size = UDim2.fromOffset(132, 286)
+	sidebar.Position = UDim2.fromOffset(10, 50)
+	sidebar.BackgroundColor3 = RAYFIELD_SURFACE
+	sidebar.BorderSizePixel = 0
+	sidebar.Parent = win
+	Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 8)
+	local sideStroke = Instance.new("UIStroke")
+	sideStroke.Color = RAYFIELD_BORDER
+	sideStroke.Thickness = 1
+	sideStroke.Parent = sidebar
+
+	local searchBox = Instance.new("TextBox")
+	searchBox.Size = UDim2.new(1, -14, 0, 26)
+	searchBox.Position = UDim2.fromOffset(7, 8)
+	searchBox.BackgroundColor3 = RAYFIELD_ELEVATED
+	searchBox.TextColor3 = RAYFIELD_TEXT
+	searchBox.PlaceholderColor3 = RAYFIELD_MUTED
+	searchBox.PlaceholderText = "Search..."
+	searchBox.Text = ""
+	searchBox.ClearTextOnFocus = false
+	searchBox.Font = Enum.Font.Gotham
+	searchBox.TextSize = 11
+	searchBox.BorderSizePixel = 0
+	searchBox.Parent = sidebar
+	Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 6)
+
+	local tabNames = { "Bot", "Assist", "Human", "Keys", "Config" }
+	local tabButtons = {}
+	local pages = {}
+	local activeTab = "Bot"
+
+	local tabList = Instance.new("Frame")
+	tabList.Size = UDim2.new(1, -14, 1, -44)
+	tabList.Position = UDim2.fromOffset(7, 40)
+	tabList.BackgroundTransparency = 1
+	tabList.Parent = sidebar
+
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.Padding = UDim.new(0, 4)
+	tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	tabLayout.Parent = tabList
+
+	-- Right Content Area
+	local contentArea = Instance.new("Frame")
+	contentArea.Size = UDim2.new(1, -158, 1, -56)
+	contentArea.Position = UDim2.fromOffset(148, 50)
+	contentArea.BackgroundColor3 = RAYFIELD_SURFACE
+	contentArea.BorderSizePixel = 0
+	contentArea.Parent = win
+	Instance.new("UICorner", contentArea).CornerRadius = UDim.new(0, 8)
+	local contentStroke = Instance.new("UIStroke")
+	contentStroke.Color = RAYFIELD_BORDER
+	contentStroke.Thickness = 1
+	contentStroke.Parent = contentArea
+
+	local sectionHeader = Instance.new("TextLabel")
+	sectionHeader.Size = UDim2.new(1, -20, 0, 24)
+	sectionHeader.Position = UDim2.fromOffset(10, 6)
+	sectionHeader.BackgroundTransparency = 1
+	sectionHeader.Text = "BOT CONFIGURATION"
+	sectionHeader.TextColor3 = RAYFIELD_MUTED
+	sectionHeader.Font = Enum.Font.GothamBold
+	sectionHeader.TextSize = 10
+	sectionHeader.TextXAlignment = Enum.TextXAlignment.Left
+	sectionHeader.Parent = contentArea
+
+	local pagesHolder = Instance.new("Frame")
+	pagesHolder.Size = UDim2.new(1, -16, 1, -34)
+	pagesHolder.Position = UDim2.fromOffset(8, 30)
+	pagesHolder.BackgroundTransparency = 1
+	pagesHolder.Parent = contentArea
+
+	local searchableRows = {} -- { frame, keywords }
+
+	local function applySearchFilter()
+		local q = string.lower(string.gsub(searchBox.Text or "", "^%s*(.-)%s*$", "%1"))
+		for _, entry in ipairs(searchableRows) do
+			if q == "" then
+				entry.frame.Visible = true
+			else
+				entry.frame.Visible = string.find(entry.keywords, q, 1, true) ~= nil
+			end
+		end
+	end
+
+	searchBox:GetPropertyChangedSignal("Text"):Connect(applySearchFilter)
+
+	local function selectTab(name)
+		activeTab = name
+		sectionHeader.Text = string.upper(name) .. " MODULE"
+		for tName, page in pairs(pages) do
+			page.Visible = (tName == name)
+		end
+		for tName, btn in pairs(tabButtons) do
+			local selected = (tName == name)
+			btn.BackgroundColor3 = selected and RAYFIELD_ACCENT_SOFT or RAYFIELD_ELEVATED
+			btn.TextColor3 = selected and RAYFIELD_TEXT or RAYFIELD_MUTED
+		end
+	end
+
+	for idx, tName in ipairs(tabNames) do
+		local b = Instance.new("TextButton")
+		b.LayoutOrder = idx
+		b.Size = UDim2.new(1, 0, 0, 28)
+		b.BackgroundColor3 = RAYFIELD_ELEVATED
+		b.TextColor3 = RAYFIELD_MUTED
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 11
+		b.Text = tName
+		b.BorderSizePixel = 0
+		b.Parent = tabList
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		b.MouseButton1Click:Connect(function()
+			selectTab(tName)
+		end)
+		tabButtons[tName] = b
+
+		local page = Instance.new("ScrollingFrame")
+		page.Size = UDim2.new(1, 0, 1, 0)
+		page.BackgroundTransparency = 1
+		page.ScrollBarThickness = 3
+		page.ScrollBarImageColor3 = RAYFIELD_ACCENT
+		page.CanvasSize = UDim2.fromOffset(0, 0)
+		page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		page.Visible = false
+		page.Parent = pagesHolder
+
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 6)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = page
+
+		pages[tName] = page
+	end
+
+	local updaters = {}
+
+	local function addRayfieldToggle(parent, titleText, descText, getActive, onToggle)
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -4, 0, 38)
+		card.BackgroundColor3 = RAYFIELD_ELEVATED
+		card.BorderSizePixel = 0
+		card.Parent = parent
+		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
+
+		local title = Instance.new("TextLabel")
+		title.Size = UDim2.new(1, -76, 0, 16)
+		title.Position = UDim2.fromOffset(10, 4)
+		title.BackgroundTransparency = 1
+		title.Text = titleText
+		title.TextColor3 = RAYFIELD_TEXT
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 11
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.Parent = card
+
+		local desc = Instance.new("TextLabel")
+		desc.Size = UDim2.new(1, -76, 0, 14)
+		desc.Position = UDim2.fromOffset(10, 20)
+		desc.BackgroundTransparency = 1
+		desc.Text = descText
+		desc.TextColor3 = RAYFIELD_MUTED
+		desc.Font = Enum.Font.Gotham
+		desc.TextSize = 10
+		desc.TextXAlignment = Enum.TextXAlignment.Left
+		desc.Parent = card
+
+		local pill = Instance.new("TextButton")
+		pill.Size = UDim2.fromOffset(54, 22)
+		pill.Position = UDim2.new(1, -64, 0.5, -11)
+		pill.Font = Enum.Font.GothamBold
+		pill.TextSize = 10
+		pill.BorderSizePixel = 0
+		pill.Parent = card
+		Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+		local function sync()
+			local active = getActive()
+			pill.Text = active and "ON" or "OFF"
+			pill.BackgroundColor3 = active and RAYFIELD_ACCENT or RAYFIELD_BORDER
+			pill.TextColor3 = RAYFIELD_TEXT
+		end
+
+		pill.MouseButton1Click:Connect(function()
+			onToggle()
+			sync()
+			if refreshUiFn then
+				refreshUiFn()
+			end
+		end)
+
+		table.insert(updaters, sync)
+		table.insert(searchableRows, {
+			frame = card,
+			keywords = string.lower(titleText .. " " .. descText),
+		})
+		sync()
+		return card
+	end
+
+	local function addRayfieldSlider(parent, labelText, getVal, setVal, step, minVal, maxVal, fmt)
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -4, 0, 42)
+		card.BackgroundColor3 = RAYFIELD_ELEVATED
+		card.BorderSizePixel = 0
+		card.Parent = parent
+		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 7)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -86, 0, 16)
+		lbl.Position = UDim2.fromOffset(10, 4)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = RAYFIELD_TEXT
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = card
+
+		local valBadge = Instance.new("TextLabel")
+		valBadge.Size = UDim2.fromOffset(68, 16)
+		valBadge.Position = UDim2.new(1, -78, 0, 4)
+		valBadge.BackgroundTransparency = 1
+		valBadge.TextColor3 = RAYFIELD_ACCENT
+		valBadge.Font = Enum.Font.Code
+		valBadge.TextSize = 11
+		valBadge.TextXAlignment = Enum.TextXAlignment.Right
+		valBadge.Parent = card
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, -20, 0, 6)
+		track.Position = UDim2.fromOffset(10, 26)
+		track.BackgroundColor3 = RAYFIELD_BORDER
+		track.Text = ""
+		track.BorderSizePixel = 0
+		track.Parent = card
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BackgroundColor3 = RAYFIELD_ACCENT
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.Position = UDim2.new(0, -6, 0.5, -6)
+		knob.BackgroundColor3 = RAYFIELD_TEXT
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		local function quantize(rawVal)
+			local clamped = math.clamp(rawVal, minVal, maxVal)
+			if step and step > 0 then
+				local snapped = minVal + math.floor(((clamped - minVal) / step) + 0.5) * step
+				return math.clamp(tonumber(string.format("%.4f", snapped)) or snapped, minVal, maxVal)
+			end
+			return clamped
+		end
+
+		local function sync()
+			local v = getVal()
+			local span = math.max(0.0001, maxVal - minVal)
+			local ratio = math.clamp((v - minVal) / span, 0, 1)
+			lbl.Text = labelText
+			valBadge.Text = string.format(fmt or "%g", v)
+			fill.Size = UDim2.new(ratio, 0, 1, 0)
+			knob.Position = UDim2.new(ratio, -6, 0.5, -6)
+		end
+
+		local sliding = false
+		local function updateFromX(mouseX)
+			local absPos = track.AbsolutePosition.X
+			local absW = math.max(1, track.AbsoluteSize.X)
+			local r = math.clamp((mouseX - absPos) / absW, 0, 1)
+			local nextV = quantize(minVal + (r * (maxVal - minVal)))
+			setVal(nextV)
+			saveConfig()
+			sync()
+			if refreshUiFn then
+				refreshUiFn()
+			end
+		end
+
+		track.MouseButton1Down:Connect(function(x)
+			sliding = true
+			updateFromX(x)
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if sliding and input.UserInputType == Enum.UserInputType.MouseMovement then
+				updateFromX(input.Position.X)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				sliding = false
+			end
+		end)
+
+		table.insert(updaters, sync)
+		table.insert(searchableRows, {
+			frame = card,
+			keywords = string.lower(labelText),
+		})
+		sync()
+	end
+
+	local function addRayfieldButton(parent, labelText, subText, accentColor, onClick)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -4, 0, 32)
+		btn.BackgroundColor3 = accentColor or RAYFIELD_ELEVATED
+		btn.TextColor3 = RAYFIELD_TEXT
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 11
+		btn.Text = subText and (labelText .. "  •  " .. subText) or labelText
+		btn.BorderSizePixel = 0
+		btn.Parent = parent
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+		btn.MouseButton1Click:Connect(onClick)
+		table.insert(searchableRows, {
+			frame = btn,
+			keywords = string.lower(labelText .. " " .. (subText or "")),
+		})
+		return btn
+	end
+
+	-- Bot Tab
+	addRayfieldToggle(pages.Bot, "Bot Autoplay", "Automatic lane timing", function() return settings.mode == "Bot" end, function() setMode("Bot") end)
+	addRayfieldSlider(pages.Bot, "Hit Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
+	addRayfieldSlider(pages.Bot, "Timing Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
+	addRayfieldSlider(pages.Bot, "Miss Chance", function() return settings.missChancePerNote end, function(v) settings.missChancePerNote = v end, 1, 0, 25, "%d%%")
+
+	-- Assist Tab
+	addRayfieldToggle(pages.Assist, "Assist Buffer", "Buffers manual key presses", function() return settings.mode == "Assist" end, function() setMode("Assist") end)
+	addRayfieldSlider(pages.Assist, "Target Offset", function() return settings.earlyMs end, function(v) settings.earlyMs = v end, 5, -120, 120, "%+dms")
+	addRayfieldSlider(pages.Assist, "Buffer Window", function() return settings.assistBufferWindowMs end, function(v) settings.assistBufferWindowMs = v end, 5, 40, 240, "%dms")
+	addRayfieldSlider(pages.Assist, "Timing Jitter", function() return settings.timingJitterMs end, function(v) settings.timingJitterMs = v end, 1, 0, 40, "%dms")
+
+	-- Human Tab
+	addRayfieldToggle(pages.Human, "Human Simulation", "Range timing & stamina drain", function() return settings.mode == "Human" end, function() setMode("Human") end)
+	addRayfieldSlider(pages.Human, "Range Min", function() return settings.humanMinMs end, function(v)
+		settings.humanMinMs = v
+		if settings.humanMaxMs < v then settings.humanMaxMs = v end
+	end, 1, -100, 120, "%+dms")
+	addRayfieldSlider(pages.Human, "Range Max", function() return settings.humanMaxMs end, function(v)
+		settings.humanMaxMs = v
+		if settings.humanMinMs > v then settings.humanMinMs = v end
+	end, 1, -100, 120, "%+dms")
+	addRayfieldSlider(pages.Human, "Stamina Drain", function() return settings.staminaDrainPerHit end, function(v) settings.staminaDrainPerHit = v end, 0.2, 0, 10, "%.1f%%")
+	addRayfieldSlider(pages.Human, "Stamina Regen", function() return settings.staminaRegenPerSec end, function(v) settings.staminaRegenPerSec = v end, 1, 0, 30, "%.0f%%/s")
+	addRayfieldSlider(pages.Human, "Fatigue Spread", function() return settings.fatigueExtraMs end, function(v) settings.fatigueExtraMs = v end, 1, 0, 60, "%dms")
+	addRayfieldButton(pages.Human, "Restore Stamina", "Set to 100%", RAYFIELD_ACCENT_SOFT, function()
+		nerves.stamina = 100
+		if refreshUiFn then refreshUiFn() end
+	end)
+
+	-- Keys Tab
+	for i, lane in ipairs(LANES) do
+		local kBtn = addRayfieldButton(pages.Keys, "Lane " .. i .. " Key", lane.key, RAYFIELD_ELEVATED, function()
+			listeningTarget = { kind = "lane", index = i }
+			if refreshUiFn then refreshUiFn() end
+		end)
+		table.insert(updaters, function()
+			if listeningTarget and listeningTarget.kind == "lane" and listeningTarget.index == i then
+				kBtn.Text = "Lane " .. i .. " Key  •  [PRESS KEY]"
+			else
+				kBtn.Text = "Lane " .. i .. " Key  •  [" .. lane.key .. "]"
+			end
+		end)
+	end
+
+	local toggleKeyBtn = addRayfieldButton(pages.Keys, "UI Toggle Key", settings.uiToggleKey, RAYFIELD_ELEVATED, function()
+		listeningTarget = { kind = "uiToggle" }
+		if refreshUiFn then refreshUiFn() end
+	end)
+	table.insert(updaters, function()
+		if listeningTarget and listeningTarget.kind == "uiToggle" then
+			toggleKeyBtn.Text = "UI Toggle Key  •  [PRESS KEY]"
+		else
+			toggleKeyBtn.Text = "UI Toggle Key  •  [" .. settings.uiToggleKey .. "]"
+		end
+	end)
+
+	-- Config Tab (Share / Export / Import / Save / Reset)
+	local shareBox = Instance.new("TextBox")
+	shareBox.Size = UDim2.new(1, -4, 0, 56)
+	shareBox.BackgroundColor3 = RAYFIELD_BG
+	shareBox.TextColor3 = RAYFIELD_TEXT
+	shareBox.PlaceholderColor3 = RAYFIELD_MUTED
+	shareBox.PlaceholderText = "Paste R4K1:... or JSON config here to import"
+	shareBox.Text = exportConfigString()
+	shareBox.MultiLine = true
+	shareBox.TextWrapped = true
+	shareBox.ClearTextOnFocus = false
+	shareBox.Font = Enum.Font.Code
+	shareBox.TextSize = 10
+	shareBox.TextXAlignment = Enum.TextXAlignment.Left
+	shareBox.TextYAlignment = Enum.TextYAlignment.Top
+	shareBox.BorderSizePixel = 0
+	shareBox.Parent = pages.Config
+	Instance.new("UICorner", shareBox).CornerRadius = UDim.new(0, 7)
+	local shareStroke = Instance.new("UIStroke")
+	shareStroke.Color = RAYFIELD_BORDER
+	shareStroke.Thickness = 1
+	shareStroke.Parent = shareBox
+	table.insert(searchableRows, {
+		frame = shareBox,
+		keywords = "share export import code config string",
+	})
+
+	local shareStatusLbl = Instance.new("TextLabel")
+	shareStatusLbl.Size = UDim2.new(1, -4, 0, 16)
+	shareStatusLbl.BackgroundTransparency = 1
+	shareStatusLbl.Text = "Ready to share or import"
+	shareStatusLbl.TextColor3 = RAYFIELD_MUTED
+	shareStatusLbl.Font = Enum.Font.Code
+	shareStatusLbl.TextSize = 10
+	shareStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	shareStatusLbl.Parent = pages.Config
+
+	local shareBtnRow = Instance.new("Frame")
+	shareBtnRow.Size = UDim2.new(1, -4, 0, 32)
+	shareBtnRow.BackgroundTransparency = 1
+	shareBtnRow.Parent = pages.Config
+
+	local exportCopyBtn = Instance.new("TextButton")
+	exportCopyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+	exportCopyBtn.Position = UDim2.fromOffset(0, 0)
+	exportCopyBtn.BackgroundColor3 = RAYFIELD_ACCENT_SOFT
+	exportCopyBtn.TextColor3 = RAYFIELD_TEXT
+	exportCopyBtn.Font = Enum.Font.GothamBold
+	exportCopyBtn.TextSize = 11
+	exportCopyBtn.Text = "Copy Share Code"
+	exportCopyBtn.BorderSizePixel = 0
+	exportCopyBtn.Parent = shareBtnRow
+	Instance.new("UICorner", exportCopyBtn).CornerRadius = UDim.new(0, 7)
+
+	local importApplyBtn = Instance.new("TextButton")
+	importApplyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+	importApplyBtn.Position = UDim2.new(0.5, 3, 0, 0)
+	importApplyBtn.BackgroundColor3 = RAYFIELD_ELEVATED
+	importApplyBtn.TextColor3 = RAYFIELD_TEXT
+	importApplyBtn.Font = Enum.Font.GothamBold
+	importApplyBtn.TextSize = 11
+	importApplyBtn.Text = "Import Code"
+	importApplyBtn.BorderSizePixel = 0
+	importApplyBtn.Parent = shareBtnRow
+	Instance.new("UICorner", importApplyBtn).CornerRadius = UDim.new(0, 7)
+
+	exportCopyBtn.MouseButton1Click:Connect(function()
+		local code = exportConfigString()
+		shareBox.Text = code
+		local copied = copyToClipboard(code)
+		shareStatusLbl.Text = copied and "Copied share code to clipboard" or "Generated code (select box to copy)"
+		shareStatusLbl.TextColor3 = RAYFIELD_OK
+	end)
+
+	importApplyBtn.MouseButton1Click:Connect(function()
+		local ok, msg = importConfigString(shareBox.Text)
+		shareStatusLbl.Text = msg
+		shareStatusLbl.TextColor3 = ok and RAYFIELD_OK or RAYFIELD_WARN
+		if ok then
+			shareBox.Text = exportConfigString()
+		end
+	end)
+
+	addRayfieldButton(pages.Config, "Save Config", "Write to disk & memory", RAYFIELD_ELEVATED, function()
+		saveConfig()
+		shareStatusLbl.Text = "Config saved"
+		shareStatusLbl.TextColor3 = RAYFIELD_OK
+	end)
+
+	addRayfieldButton(pages.Config, "Reset Defaults", "Restore stock binds & settings", Color3.fromRGB(66, 32, 38), function()
+		resetDefaults()
+		shareBox.Text = exportConfigString()
+		shareStatusLbl.Text = "Reset to defaults"
+		shareStatusLbl.TextColor3 = RAYFIELD_WARN
+	end)
+
+	refreshUiFn = function()
+		local isRun = runtime.running and runtime.active
+		runBtn.Text = isRun and "ACTIVE" or "PAUSED"
+		runBtn.TextColor3 = isRun and RAYFIELD_OK or RAYFIELD_WARN
+		subPill.Text = string.format("%s  |  %+dms  |  STM %.0f%%", string.upper(settings.mode), settings.earlyMs, nerves.stamina)
+		for _, fn in ipairs(updaters) do
+			fn()
+		end
+	end
+
+	selectTab(activeTab)
+	refreshUiFn()
+end
+
+buildRayfieldUI()
