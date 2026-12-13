@@ -1,4 +1,4 @@
--- RhythmGui | Ported Long-Note Detection & Hold/Release + Grey/Black Frosted UI
+-- RhythmGui | Complete Script: Pooled-Note Reset + Key Warm-Up + LN Hold + Bot Offset Jump
 -- Targets: PlayerGui > RhythmGui > Frame > Frame ({0, 960}, {0, 512})
 -- Lanes:
 --   Lane 1: Pos 0,0 0,0     / Size 0,149 1,0
@@ -78,6 +78,7 @@ end
 local DEFAULT_SETTINGS = {
 	mode = "Bot",
 	earlyMs = -25,
+	offsetJumpMs = 0,
 	timingJitterMs = 10,
 	missChancePerNote = 4,
 	assistBufferWindowMs = 130,
@@ -119,10 +120,12 @@ local nerves = {
 	stamina = 100,
 }
 
+local offsetJumpSign = -1
+local warmedKeys = {}
 local hitNotes = setmetatable({}, { __mode = "k" })
 local lastNoteLane = setmetatable({}, { __mode = "k" })
 local lastNotePos = setmetatable({}, { __mode = "k" })
-local heldLanes = {}      -- [lane.key] = { note, keyCode, laneImg, lane, releaseDelaySec, maxReleaseAt }
+local heldLanes = {}      -- [lane.key] = { note, keyCode, laneImg, lane, releaseDelaySec, maxReleaseAt, missingFrames }
 local timedReleases = {}  -- [lane.key] = { releaseAt, keyCode, laneImg }
 local pendingDowns = {}   -- [lane.key] = { pressAt, lane, laneImg, isLong, noteFrame, holdSec, releaseDelaySec }
 local queuedInputs = {}
@@ -256,6 +259,7 @@ local function buildConfigPayload()
 	return {
 		mode = settings.mode,
 		earlyMs = settings.earlyMs,
+		offsetJumpMs = settings.offsetJumpMs,
 		timingJitterMs = settings.timingJitterMs,
 		missChancePerNote = settings.missChancePerNote,
 		assistBufferWindowMs = settings.assistBufferWindowMs,
@@ -312,6 +316,7 @@ local function applyConfigTable(cfg)
 	end
 	for _, k in ipairs({
 		"earlyMs",
+		"offsetJumpMs",
 		"timingJitterMs",
 		"missChancePerNote",
 		"assistBufferWindowMs",
@@ -519,17 +524,19 @@ local function findContainer()
 		return nil
 	end
 	local direct = rhythmGui:FindFirstChild("Frame") and rhythmGui.Frame:FindFirstChild("Frame")
-	if direct and direct:IsA("Frame") then
+	if direct and direct:IsA("Frame") and direct.AbsoluteSize.X > 10 and direct.AbsoluteSize.Y > 10 then
 		return direct
 	end
 	for _, obj in ipairs(rhythmGui:GetDescendants()) do
 		if obj:IsA("Frame")
+			and obj.AbsoluteSize.X > 10
+			and obj.AbsoluteSize.Y > 10
 			and near(obj.Position.X.Offset, CONTAINER_POS.X, POS_TOLERANCE)
 			and near(obj.Position.Y.Offset, CONTAINER_POS.Y, POS_TOLERANCE) then
 			return obj
 		end
 	end
-	return nil
+	return direct
 end
 
 local function findLaneReceptor(container, lane)
@@ -589,20 +596,49 @@ local function isNoteFrame(obj, container)
 	end
 	local sx = obj.Size.X.Offset
 	local sy = obj.Size.Y.Offset
-	if near(sx, NOTE_WIDTH, SIZE_TOLERANCE) and sy >= (MIN_NOTE_HEIGHT - SIZE_TOLERANCE) then
+	local absX = obj.AbsoluteSize.X
+	local absY = obj.AbsoluteSize.Y
+	if (near(sx, NOTE_WIDTH, SIZE_TOLERANCE + 8) or near(absX, NOTE_WIDTH, SIZE_TOLERANCE + 16))
+		and (sy >= 40 or absY >= 40) then
 		return true
 	end
-	if hasCornerRadiusHalfZero(obj) and sy >= 40 then
+	if hasCornerRadiusHalfZero(obj) and (sy >= 30 or absY >= 30) then
 		return true
 	end
 	return false
 end
 
 local function setKeyDown(keyCode, down)
-	if VirtualInputManager and keyCode then
-		pcall(function()
+	if not keyCode then
+		return
+	end
+	local sent = false
+	if VirtualInputManager then
+		local ok = pcall(function()
 			VirtualInputManager:SendKeyEvent(down, keyCode, false, game)
 		end)
+		if ok then
+			sent = true
+		end
+	end
+	if not sent or down then
+		if down and type(keypress) == "function" then
+			pcall(keypress, keyCode.Value)
+		elseif (not down) and type(keyrelease) == "function" then
+			pcall(keyrelease, keyCode.Value)
+		end
+	end
+end
+
+local function warmUpLaneKeys()
+	for _, lane in ipairs(LANES) do
+		if lane.keyCode and not warmedKeys[lane.keyCode] then
+			warmedKeys[lane.keyCode] = true
+			setKeyDown(lane.keyCode, true)
+			task.delay(0.015, function()
+				setKeyDown(lane.keyCode, false)
+			end)
+		end
 	end
 end
 
@@ -714,6 +750,8 @@ local function resetDefaults()
 		LANES[i].receptorX = dLane.receptorX
 	end
 	nerves.stamina = 100
+	offsetJumpSign = -1
+	table.clear(warmedKeys)
 	rebuildKeybindMap()
 	saveConfig()
 	if refreshUiFn then
@@ -830,16 +868,14 @@ local function executeKeyDownNow(lane, laneImg, isLong, noteFrame, holdSec, rele
 	setLaneHighlight(laneImg, true)
 
 	if isLong and noteFrame then
-		local spanH = noteFrame.AbsoluteSize.Y
-		local speed = math.max(250, measuredSpeed or DEFAULT_SPEED_PX_PER_SEC)
-		local estSec = math.max(0.8, (spanH / speed) + math.max(0, releaseDelaySec or 0) + 3.0)
 		heldLanes[lane.key] = {
 			note = noteFrame,
 			keyCode = lane.keyCode,
 			laneImg = laneImg,
 			lane = lane,
 			releaseDelaySec = releaseDelaySec or 0,
-			maxReleaseAt = now + estSec,
+			maxReleaseAt = now + 15,
+			missingFrames = 0,
 		}
 	else
 		timedReleases[lane.key] = {
@@ -862,7 +898,6 @@ local function engageLaneInput(lane, laneImg, noteFrame, isHumanMode)
 		end
 	end
 
-	local now = os.clock()
 	local isLong = isTrueLongNote(noteFrame)
 	local holdSec = (not isLong) and sampleHumanTapHoldSec() or 0
 	local releaseDelaySec = (isLong and isHumanMode) and sampleHumanLongReleaseDelaySec() or 0
@@ -876,44 +911,26 @@ local function engageLaneInput(lane, laneImg, noteFrame, isHumanMode)
 		releaseLaneNow(lane.key, heldLanes[lane.key].keyCode, heldLanes[lane.key].laneImg)
 	end
 
-	local minAirGapSec = math.max(0.008, (settings.jackLiftMinMs or 14) / 1000)
-	local sinceRelease = now - (lastReleaseAt[lane.key] or 0)
-	local alreadyDown = (heldLanes[lane.key] ~= nil) or (timedReleases[lane.key] ~= nil)
-
-	if alreadyDown or sinceRelease < minAirGapSec then
-		local pressAt = math.max(now + minAirGapSec, (lastReleaseAt[lane.key] or now) + minAirGapSec)
-		pendingDowns[lane.key] = {
-			pressAt = pressAt,
-			lane = lane,
-			laneImg = laneImg,
-			isLong = isLong,
-			noteFrame = noteFrame,
-			holdSec = holdSec,
-			releaseDelaySec = releaseDelaySec,
-		}
-		return
-	end
-
-	if (now - (lastPressAt[lane.key] or 0)) < settings.repressCooldown then
-		return
-	end
-
 	executeKeyDownNow(lane, laneImg, isLong, noteFrame, holdSec, releaseDelaySec)
 end
 
 local function collectNotesByLane(container, dt)
 	local byLane = { {}, {}, {}, {} }
+	local cTop = container.AbsolutePosition.Y
+	local cBottom = cTop + container.AbsoluteSize.Y
 
 	for _, obj in ipairs(container:GetDescendants()) do
 		if isNoteFrame(obj, container) then
 			local lane = detectLaneForNote(container, obj)
 			local prevLaneIdx = lastNoteLane[obj]
 			local absPos = obj.AbsolutePosition
+			local absSize = obj.AbsoluteSize
 			local prevPos = lastNotePos[obj]
 			local dy = prevPos and (absPos.Y - prevPos.Y) or 0
 			local dx = prevPos and math.abs(absPos.X - prevPos.X) or 0
 
-			local snappedUp = prevPos and (dy < -12)
+			-- Reset pooled note state whenever it teleports upward (even small resets) or switches lanes
+			local snappedUp = prevPos and (dy < -4)
 			local laneSwitched = prevLaneIdx and lane and (prevLaneIdx ~= lane.index)
 			if snappedUp or laneSwitched then
 				hitNotes[obj] = nil
@@ -924,7 +941,14 @@ local function collectNotesByLane(container, dt)
 				end
 			end
 
-			local isFallingNote = (prevPos == nil) or snappedUp or (dy > 0.25 and dy >= dx * 0.5)
+			-- Ignore notes parked outside the visible playfield bounds so they don't get pre-marked
+			local insidePlayfield = (absPos.Y + absSize.Y) >= (cTop - 40) and absPos.Y <= (cBottom + 40)
+			if not insidePlayfield then
+				hitNotes[obj] = nil
+			end
+
+			-- Only treat as an active falling note once it is actually moving downward
+			local isFallingNote = (dy > 0.1 and dy >= dx * 0.35)
 
 			if dt > 0 and prevPos and dy > 0 then
 				local instSpeed = dy / dt
@@ -936,7 +960,7 @@ local function collectNotesByLane(container, dt)
 			lastNotePos[obj] = absPos
 			lastNoteLane[obj] = lane and lane.index or nil
 
-			if lane and isFallingNote and not hitNotes[obj] then
+			if lane and insidePlayfield and isFallingNote and not hitNotes[obj] then
 				table.insert(byLane[lane.index], obj)
 			end
 		end
@@ -953,8 +977,8 @@ local function getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
 	for _, note in ipairs(laneNotes) do
 		local nPos, nSize = note.AbsolutePosition, note.AbsoluteSize
 		local nTop = nPos.Y
-		local nBottom = nPos.Y + nSize.Y
-		if nTop <= (hitLineY + 26) and nBottom >= (hitLineY - 36) then
+		local nBottom = nPos.Y + math.max(nSize.Y, 20)
+		if nTop <= (hitLineY + 75) and nBottom >= (hitLineY - 75) then
 			table.insert(matched, note)
 		end
 	end
@@ -986,19 +1010,22 @@ RunService.RenderStepped:Connect(function(dt)
 	end
 
 	local container = findContainer()
+	if container then
+		warmUpLaneKeys()
+	end
 
 	for laneKey, hold in pairs(heldLanes) do
-	if isNoteActive(hold.note) then
-		hold.missingFrames = 0
-	else
-		hold.missingFrames = (hold.missingFrames or 0) + 1
-	end
+		if isNoteActive(hold.note) then
+			hold.missingFrames = 0
+		else
+			hold.missingFrames = (hold.missingFrames or 0) + 1
+		end
 
-	local shouldRelease = (hold.missingFrames >= 4) or (now >= (hold.maxReleaseAt or math.huge))
-	if shouldRelease then
-		releaseLaneNow(laneKey, hold.keyCode, hold.laneImg)
+		local shouldRelease = (hold.missingFrames >= 4) or (now >= (hold.maxReleaseAt or math.huge))
+		if shouldRelease then
+			releaseLaneNow(laneKey, hold.keyCode, hold.laneImg)
+		end
 	end
-end
 
 	if previewStepFn then
 		previewStepFn(now)
@@ -1040,13 +1067,21 @@ end
 	end
 
 	local isHuman = (settings.mode == "Human")
+	local isBot = (settings.mode == "Bot")
 	for _, lane in ipairs(LANES) do
 		local laneNotes = notesByLane[lane.index]
 		if #laneNotes > 0 then
-			local offsetMs = isHuman and sampleHumanRangeMs() or sampleJitteredOffsetMs(settings.earlyMs)
+			local baseOffsetMs = settings.earlyMs
+			if isBot and (settings.offsetJumpMs or 0) > 0 then
+				baseOffsetMs = baseOffsetMs + (offsetJumpSign * settings.offsetJumpMs)
+			end
+			local offsetMs = isHuman and sampleHumanRangeMs() or sampleJitteredOffsetMs(baseOffsetMs)
 			local shiftPx = (offsetMs / 1000) * measuredSpeed
 			local matched = getLaneTriggeredNotes(container, laneNotes, lane, shiftPx)
 			if #matched > 0 then
+				if isBot and (settings.offsetJumpMs or 0) > 0 then
+					offsetJumpSign = -offsetJumpSign
+				end
 				local receptorImg = findLaneReceptor(container, lane)
 				for _, note in ipairs(matched) do
 					if not shouldSkipNote(note, isHuman) then
@@ -1445,9 +1480,9 @@ local function buildRayfieldUI()
 
 	local tabNames = { "Bot", "Assist", "Human", "Overall", "Keys", "Preview", "Config" }
 	local tabTips = {
-		Bot = "Automated lane hits using your hit offset, jitter, miss chance, and human press/release tech.",
+		Bot = "Automated lane hits using your hit offset, alternating offset jump, jitter, and miss chance.",
 		Assist = "Buffers manual key presses within a time window so slightly early taps still catch notes.",
-		Human = "Simulates human timing ranges, tap hold dwell, long-note tail releases, and stamina drain.",
+		Human = "Simulates human timing ranges, tap dwell, long-note tail releases, and stamina drain.",
 		Overall = "Global consistency percentage, random hand/finger jerk spikes, and release drift controls.",
 		Keys = "Customize lane keybinds (1–4) and the key that toggles this menu.",
 		Preview = "Live visual preview of the receptor, offset trigger line, tap dwell, and long-note hold.",
@@ -1875,6 +1910,14 @@ local function buildRayfieldUI()
 	)
 	addRayfieldSlider(
 		pages.Bot,
+		"Offset Jump",
+		"Alternates hit offset down and up by this amount each hit (e.g. 15ms +/- 20ms -> -5ms / +35ms).",
+		function() return settings.offsetJumpMs end,
+		function(v) settings.offsetJumpMs = v end,
+		1, 0, 60, "+/-%dms"
+	)
+	addRayfieldSlider(
+		pages.Bot,
 		"Timing Jitter",
 		"Adds random per-note hit timing spread around the target offset.",
 		function() return settings.timingJitterMs end,
@@ -2258,9 +2301,13 @@ local function buildRayfieldUI()
 			or settings.earlyMs
 		local shiftRatio = math.clamp(-(activeOffsetMs / 1000) * 0.45, -0.45, 0.35)
 		offsetTriggerLine.Position = UDim2.new(0, 0, 0.72 + shiftRatio, 0)
+		local jumpStr = (settings.mode == "Bot" and (settings.offsetJumpMs or 0) > 0)
+			and string.format(" (+/-%dms)", settings.offsetJumpMs)
+			or ""
 		offsetInfoLbl.Text = string.format(
-			"Offset: %+dms  |  Con: %d%%  |  Jerk: %d%%",
+			"Offset: %+dms%s  |  Con: %d%%  |  Jerk: %d%%",
 			activeOffsetMs,
+			jumpStr,
 			settings.consistencyPct,
 			settings.jerkChancePct
 		)
